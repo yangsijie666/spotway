@@ -1,0 +1,37 @@
+@import "tailwindcss";
+
+:root {
+  --background: #ffffff;
+  --foreground: #1a1b1e;
+  --brand-ink: #1a1b1e;
+  --brand-accent: #e85d3f;
+  --brand-pill-bg: #f0f0f2;
+  --brand-pill-text: #3f3f46;
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-brand-ink: var(--brand-ink);
+  --color-brand-accent: var(--brand-accent);
+  --color-brand-pill-bg: var(--brand-pill-bg);
+  --color-brand-pill-text: var(--brand-pill-text);
+  --font-sans: var(--font-geist-sans), "PingFang SC", "Hiragino Sans GB", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: var(--font-geist-mono), ui-monospace, SFMono-Regular, monospace;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --background: #121316;
+    --foreground: #f4f4f5;
+    --brand-ink: #ffffff;
+    --brand-pill-bg: rgba(255, 255, 255, 0.14);
+    --brand-pill-text: #e4e4e7;
+  }
+}
+
+body {
+  background: var(--background);
+  color: var(--foreground);
+  font-family: var(--font-sans);
+}

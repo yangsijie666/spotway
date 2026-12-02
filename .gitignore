@@ -1,0 +1,39 @@
+# OS & Editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+*.swp
+*.swo
+
+# Environment files
+.env
+.env.local
+.env.*.local
+frontend/.env
+frontend/.env.local
+backend/.env
+
+# Frontend (Next.js / Node)
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+frontend/build/
+frontend/.vercel/
+frontend/*.tsbuildinfo
+frontend/next-env.d.ts
+
+# Backend (Go)
+backend/bin/
+backend/tmp/
+backend/coverage.out
+*.exe
+*.test
+*.out
+
+# Logs
+*.log
+npm-debug.log*
+pnpm-debug.log*

@@ -1,0 +1,16 @@
+{
+  "name": "SpotWay 踩点",
+  "short_name": "SpotWay",
+  "description": "轻松规划与串联每一程旅行攻略",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#1A1B1E",
+  "icons": [
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}

@@ -1,0 +1,2 @@
+DROP TABLE IF EXISTS guide_spots;
+DROP TABLE IF EXISTS guides;
