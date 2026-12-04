@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 236" width="200" height="236">
+  <defs>
+    <mask id="spotway-m5-light-mask" maskUnits="userSpaceOnUse" x="-90" y="-130" width="180" height="210">
+      <rect x="-90" y="-130" width="180" height="210" fill="#FFFFFF"/>
+      <circle cx="0" cy="-48" r="26.5" fill="#000000"/>
+      <path d="M -12,-24.5
+               C -28,-16 -32,-3 -19,6
+               C -9,13 6,12 3.5,19
+               C 1,25 -19,23 -47,29
+               L -22,55
+               C -1,41 23,35 23,16
+               C 23,-2 1,-4 -9,-12
+               C -15,-16.8 -8,-23 0,-23.5 Z"
+            fill="#000000"/>
+    </mask>
+  </defs>
+
+  <!-- A2 Pin Icon Mark -->
+  <g transform="translate(100, 100) scale(0.76)">
+    <g mask="url(#spotway-m5-light-mask)">
+      <path d="M -59.5,-22.5
+               A 64.5,64.5 0 1,1 59.5,-22.5
+               C 46,10 21,37 6,53.5
+               Q 0,59.5 -6,53.5
+               C -21,37 -46,10 -59.5,-22.5 Z"
+            fill="#1A1B1E"/>
+    </g>
+    <circle cx="0" cy="-48" r="15.2" fill="#E85D3F"/>
+  </g>
+
+  <!-- Vertical Bilingual Lockup (M5) -->
+  <text x="100" y="186" text-anchor="middle"
+        font-family="'SF Pro Rounded', 'Avenir Next', 'Helvetica Neue', -apple-system, BlinkMacSystemFont, sans-serif"
+        font-size="28" font-weight="700" letter-spacing="1" fill="#1A1B1E">Spot<tspan fill="#E85D3F">Way</tspan></text>
+
+  <text x="105.5" y="214" text-anchor="middle"
+        font-family="'PingFang SC', 'Hiragino Sans GB', 'Noto Sans SC', 'Microsoft YaHei', sans-serif"
+        font-size="15.5" font-weight="600" letter-spacing="11" fill="#52525B">标点旅行</text>
+</svg>

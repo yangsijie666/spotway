@@ -12,7 +12,7 @@ const (
 	maxDaysCount = 60
 )
 
-// Spot is an entity belonging to the Guide aggregate representing one stop ("踩点").
+// Spot is an entity belonging to the Guide aggregate representing one stop ("标点").
 type Spot struct {
 	ID         uuid.UUID
 	GuideID    uuid.UUID

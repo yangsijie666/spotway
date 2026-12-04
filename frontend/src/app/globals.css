@@ -5,8 +5,9 @@
   --foreground: #1a1b1e;
   --brand-ink: #1a1b1e;
   --brand-accent: #e85d3f;
-  --brand-pill-bg: #f0f0f2;
-  --brand-pill-text: #3f3f46;
+  --brand-muted: #52525b;
+  --brand-line: #d4d4d8;
+  --brand-surface-subtle: #f0f0f2;
 }
 
 @theme inline {
@@ -14,10 +15,11 @@
   --color-foreground: var(--foreground);
   --color-brand-ink: var(--brand-ink);
   --color-brand-accent: var(--brand-accent);
-  --color-brand-pill-bg: var(--brand-pill-bg);
-  --color-brand-pill-text: var(--brand-pill-text);
-  --font-sans: var(--font-geist-sans), "PingFang SC", "Hiragino Sans GB", -apple-system, BlinkMacSystemFont, sans-serif;
-  --font-mono: var(--font-geist-mono), ui-monospace, SFMono-Regular, monospace;
+  --color-brand-muted: var(--brand-muted);
+  --color-brand-line: var(--brand-line);
+  --color-brand-surface-subtle: var(--brand-surface-subtle);
+  --font-sans: "PingFang SC", "Hiragino Sans GB", -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -25,8 +27,9 @@
     --background: #121316;
     --foreground: #f4f4f5;
     --brand-ink: #ffffff;
-    --brand-pill-bg: rgba(255, 255, 255, 0.14);
-    --brand-pill-text: #e4e4e7;
+    --brand-muted: #a1a1aa;
+    --brand-line: #3f3f46;
+    --brand-surface-subtle: rgba(255, 255, 255, 0.12);
   }
 }
 

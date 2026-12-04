@@ -1,6 +1,6 @@
 {
-  "name": "SpotWay 踩点",
-  "short_name": "SpotWay",
+  "name": "SpotWay 标点旅行",
+  "short_name": "标点旅行",
   "description": "轻松规划与串联每一程旅行攻略",
   "start_url": "/",
   "display": "standalone",

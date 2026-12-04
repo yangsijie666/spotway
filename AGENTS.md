@@ -1,4 +1,4 @@
-# SpotWay（踩点）— Agent 开发约束与索引
+# SpotWay（标点旅行）— Agent 开发约束与索引
 
 前后端分离 Monorepo：`frontend/`（Next.js 16 App Router + React 19 + TypeScript + Tailwind CSS 4，使用 `npm`）与 `backend/`（Go + PostgreSQL，DDD 分层）。
 
@@ -14,7 +14,7 @@
 
 ### 前端（`frontend/` · Next.js + Tailwind）
 - **Next.js 16 事实来源**：编写或调整路由、Metadata、渲染与缓存逻辑前，遵循 `frontend/AGENTS.md` 查阅 `frontend/node_modules/next/dist/docs/`，以本地版本文档为准。
-- **品牌视觉约束**：页面 Logo 统一复用 `frontend/src/components/BrandLogo.tsx`；样式通过 `frontend/src/app/globals.css` 的品牌语义 token（`brand-ink` / `brand-accent` / `brand-pill-bg` / `brand-pill-text`）引用；全站保持曜石黑灰阶克制基调，仅核心原点与关键强调位使用 `#E85D3F`。
+- **品牌视觉约束**：品牌中文名统一使用「标点旅行」（英文 `SpotWay` 中 `Way` 为品牌色 `#E85D3F`）；页面 Logo 统一复用 `frontend/src/components/BrandLogo.tsx`（支持 `horizontal` M1-C 主标 / `inline` M4 官网单行标 / `vertical` M5 竖标 / `mark` 独立图形标）；样式通过 `frontend/src/app/globals.css` 语义 token（`brand-ink` / `brand-accent` / `brand-muted` / `brand-line` / `brand-surface-subtle`）引用；全站保持曜石黑灰阶克制基调，以 `#E85D3F` 作为核心品牌强调色。
 - **API 收口**：后端请求统一经由 `frontend/src/lib/api.ts` 发起，服务端地址通过 `NEXT_PUBLIC_API_BASE_URL` 配置。
 
 ### 变更验证门禁
@@ -27,7 +27,7 @@
 
 - **品牌资产与视觉规范**（涉及 Logo、Favicon、浅/深色配色、PWA 图标或新增品牌展示位时读取）：
   - 色值表、资产清单与 `<head>` 接入规范：`docs/brand/README.md`
-  - 矢量与高清 Logo 源文件：`frontend/public/brand/`（L2-1 横标 `logo-horizontal-{light,dark}.{svg,@2x.png}`、独立图形标 `logo-mark-{light,dark}.svg`、应用方标 `app-icon-square.svg`）
+  - 矢量与高清 Logo 源文件：`frontend/public/brand/`（M1-C 主横标 `logo-horizontal-{light,dark}.{svg,@2x.png}`、M4 官网单行标 `logo-inline-{light,dark}.{svg,@2x.png}`、M5 竖排标 `logo-vertical-{light,dark}.{svg,@2x.png}`、独立图形标 `logo-mark-{light,dark}.svg`、应用方标 `app-icon-square.svg`）
   - 站点图标与 PWA 清单：`frontend/public/{favicon.ico,favicon.svg,apple-touch-icon.png,icon-512.png,manifest.webmanifest}` 及 `frontend/src/app/favicon.ico`
   - 前端品牌组件与样式 Token：`frontend/src/components/BrandLogo.tsx`、`frontend/src/app/globals.css`
 - **Next.js 16 破坏性变更与框架指南**（修改前端页面、Layout、Routing 或 Next 配置前读取）：`frontend/AGENTS.md` → `frontend/node_modules/next/dist/docs/`
