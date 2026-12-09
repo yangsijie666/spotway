@@ -29,6 +29,26 @@ describe("BrandLogo", () => {
     const imgs = container.querySelectorAll("img");
     expect(imgs.length).toBeGreaterThanOrEqual(1);
   });
+
+  it("uses CSS variable height instead of inline style.height so responsive CSS classes like sw-brand-horizontal-svg can override on mobile", () => {
+    const { container } = render(
+      <BrandLogo variant="horizontal" height={46} className="sw-brand-horizontal-svg" />,
+    );
+    const wrapper = container.firstElementChild as HTMLElement | null;
+    expect(wrapper).not.toBeNull();
+    expect(wrapper?.className).toContain("sw-brand-wordmark");
+    expect(wrapper?.className).toContain("sw-brand-horizontal-svg");
+    expect(wrapper?.style.height).toBe("");
+    expect(wrapper?.style.getPropertyValue("--sw-brand-logo-h")).toBe("46px");
+
+    const { container: darkContainer } = render(
+      <BrandLogo tone="on-dark" height={60} />,
+    );
+    const darkWrapper = darkContainer.firstElementChild as HTMLElement | null;
+    expect(darkWrapper?.className).toContain("sw-brand-wordmark");
+    expect(darkWrapper?.style.height).toBe("");
+    expect(darkWrapper?.style.getPropertyValue("--sw-brand-logo-h")).toBe("60px");
+  });
 });
 
 describe("TravelerAvatar", () => {

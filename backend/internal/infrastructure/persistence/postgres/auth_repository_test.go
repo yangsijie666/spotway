@@ -45,7 +45,7 @@ func TestAuthRepository_EmailMergeIdentityStabilityAndDefaultTrip(t *testing.T) 
 	if err != nil {
 		t.Skipf("postgres unavailable: %v", err)
 	}
-	defer pool.Close()
+	t.Cleanup(pool.Close)
 
 	repo := NewAuthRepository(pool)
 	now := time.Now().UTC().Truncate(time.Microsecond)
@@ -54,7 +54,9 @@ func TestAuthRepository_EmailMergeIdentityStabilityAndDefaultTrip(t *testing.T) 
 	ghUID := "gh-" + uniq
 
 	t.Cleanup(func() {
-		_, _ = pool.Exec(context.Background(), `DELETE FROM users WHERE email = $1`, email1.String())
+		if _, err := pool.Exec(context.Background(), `DELETE FROM users WHERE email = $1`, email1.String()); err != nil {
+			t.Errorf("cleanup auth test user %s: %v", email1.String(), err)
+		}
 	})
 
 	// 1. First GitHub login creates user + identity + default 3-day empty trip

@@ -1,4 +1,4 @@
-import { useId } from "react";
+import { type CSSProperties, useId } from "react";
 import Image from "next/image";
 import { cn } from "@/lib/utils";
 
@@ -144,11 +144,15 @@ function HorizontalWordmark({
     </svg>
   );
 
+  const wordmarkStyle = {
+    "--sw-brand-logo-h": `${height}px`,
+  } as CSSProperties;
+
   if (tone === "on-dark") {
     return (
       <span
-        className={cn("inline-flex items-center", className)}
-        style={{ height }}
+        className={cn("sw-brand-wordmark inline-flex items-center", className)}
+        style={wordmarkStyle}
       >
         {renderSvg(true, darkMaskId)}
       </span>
@@ -157,8 +161,8 @@ function HorizontalWordmark({
 
   return (
     <span
-      className={cn("inline-flex items-center", className)}
-      style={{ height }}
+      className={cn("sw-brand-wordmark inline-flex items-center", className)}
+      style={wordmarkStyle}
     >
       {renderSvg(false, lightMaskId, "block dark:hidden")}
       {renderSvg(true, darkMaskId, "hidden dark:block")}

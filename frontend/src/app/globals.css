@@ -410,6 +410,10 @@ textarea::placeholder {
   .dark ::-webkit-scrollbar-thumb:hover {
     background: rgb(255 255 255 / 0.38);
   }
+
+  .sw-brand-wordmark {
+    height: var(--sw-brand-logo-h, 40px);
+  }
 }
 
 @layer components {

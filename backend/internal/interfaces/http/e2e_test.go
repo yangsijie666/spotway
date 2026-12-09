@@ -41,7 +41,7 @@ func TestFullBackendE2E_All17RoutesRealPG16AndS3(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres/pgbouncer unavailable at %s: %v", dsn, err)
 	}
-	defer pool.Close()
+	t.Cleanup(pool.Close)
 
 	s3Endpoint := os.Getenv("TEST_S3_ENDPOINT")
 	if s3Endpoint == "" {
@@ -71,7 +71,9 @@ func TestFullBackendE2E_All17RoutesRealPG16AndS3(t *testing.T) {
 	uniq := uuid.NewString()[:8]
 	userEmail, _ := domainAuth.NewEmail("e2e-" + uniq + "@spotway.app")
 	t.Cleanup(func() {
-		_, _ = pool.Exec(context.Background(), `DELETE FROM users WHERE email = $1`, userEmail.String())
+		if _, err := pool.Exec(context.Background(), `DELETE FROM users WHERE email = $1`, userEmail.String()); err != nil {
+			t.Errorf("cleanup e2e user %s: %v", userEmail.String(), err)
+		}
 	})
 
 	oauthProvider := &stubOAuthProvider{
@@ -210,8 +212,12 @@ func TestFullBackendE2E_All17RoutesRealPG16AndS3(t *testing.T) {
 		t.Fatalf("CreateInviteCodes: %v", err)
 	}
 	t.Cleanup(func() {
-		_, _ = pool.Exec(context.Background(), `DELETE FROM invite_redemptions WHERE invite_code_id = $1`, e2eCode.ID())
-		_, _ = pool.Exec(context.Background(), `DELETE FROM invite_codes WHERE id = $1`, e2eCode.ID())
+		if _, err := pool.Exec(context.Background(), `DELETE FROM invite_redemptions WHERE invite_code_id = $1`, e2eCode.ID()); err != nil {
+			t.Errorf("cleanup e2e invite redemptions: %v", err)
+		}
+		if _, err := pool.Exec(context.Background(), `DELETE FROM invite_codes WHERE id = $1`, e2eCode.ID()); err != nil {
+			t.Errorf("cleanup e2e invite code: %v", err)
+		}
 	})
 	rec, env = callAuthed(http.MethodPost, "/api/v1/auth/invite/redeem", map[string]any{
 		"code": e2eCode.Code(),
@@ -357,13 +363,15 @@ func TestWaitlistRedeemAndTripAccessE2E(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres/pgbouncer unavailable at %s: %v", dsn, err)
 	}
-	defer pool.Close()
+	t.Cleanup(pool.Close)
 
 	uniq := uuid.NewString()[:8]
 	upperUniq := strings.ToUpper(uniq)
 	userEmail, _ := domainAuth.NewEmail("wait-e2e-" + uniq + "@spotway.app")
 	t.Cleanup(func() {
-		_, _ = pool.Exec(context.Background(), `DELETE FROM users WHERE email = $1`, userEmail.String())
+		if _, err := pool.Exec(context.Background(), `DELETE FROM users WHERE email = $1`, userEmail.String()); err != nil {
+			t.Errorf("cleanup e2e user %s: %v", userEmail.String(), err)
+		}
 	})
 
 	oauthProvider := &stubOAuthProvider{
@@ -501,8 +509,12 @@ func TestWaitlistRedeemAndTripAccessE2E(t *testing.T) {
 	}
 	t.Cleanup(func() {
 		for _, id := range []uuid.UUID{expiredCode.ID(), validCode.ID()} {
-			_, _ = pool.Exec(context.Background(), `DELETE FROM invite_redemptions WHERE invite_code_id = $1`, id)
-			_, _ = pool.Exec(context.Background(), `DELETE FROM invite_codes WHERE id = $1`, id)
+			if _, err := pool.Exec(context.Background(), `DELETE FROM invite_redemptions WHERE invite_code_id = $1`, id); err != nil {
+				t.Errorf("cleanup waitlist invite redemptions %s: %v", id, err)
+			}
+			if _, err := pool.Exec(context.Background(), `DELETE FROM invite_codes WHERE id = $1`, id); err != nil {
+				t.Errorf("cleanup waitlist invite code %s: %v", id, err)
+			}
 		}
 	})
 
