@@ -21,6 +21,9 @@ export const API_ERROR_CODES = {
   INVALID_OAUTH_STATE: 20002,
   FORBIDDEN: 20003,
   VERIFIED_EMAIL_REQUIRED: 20004,
+  INVITE_REQUIRED: 20005,
+  INVITE_CODE_INVALID: 20006,
+  INVITE_CODE_UNAVAILABLE: 20007,
   NOT_FOUND: 30001,
   VERSION_CONFLICT: 30002,
   CATEGORY_IMMUTABLE: 30003,
@@ -54,6 +57,22 @@ export class ApiError extends Error {
     return this.code === API_ERROR_CODES.UNAUTHORIZED || this.httpStatus === 401;
   }
 
+  isInviteRequired(): boolean {
+    return this.code === API_ERROR_CODES.INVITE_REQUIRED;
+  }
+
+  isInviteCodeInvalid(): boolean {
+    return this.code === API_ERROR_CODES.INVITE_CODE_INVALID;
+  }
+
+  isInviteCodeUnavailable(): boolean {
+    return this.code === API_ERROR_CODES.INVITE_CODE_UNAVAILABLE;
+  }
+
+  isRateLimited(): boolean {
+    return this.code === API_ERROR_CODES.RATE_LIMITED || this.httpStatus === 429;
+  }
+
   isVersionConflict(): boolean {
     return this.code === API_ERROR_CODES.VERSION_CONFLICT;
   }
@@ -67,11 +86,18 @@ export class ApiError extends Error {
   }
 }
 
+export type AccessStatus = "waitlisted" | "active";
+
 export interface AuthUserDTO {
   id: string;
   display_name: string;
   email: string;
   avatar_url: string;
+  access_status: AccessStatus;
+}
+
+export interface RedeemInviteResponseDTO {
+  access_status: "active";
 }
 
 export interface TripDTO {
@@ -356,6 +382,12 @@ export const spotwayApi = {
   logout: () =>
     request<{ logged_out: boolean }>("/api/v1/auth/logout", {
       method: "POST",
+    }),
+
+  redeemInviteCode: (code: string) =>
+    request<RedeemInviteResponseDTO>("/api/v1/auth/invite/redeem", {
+      method: "POST",
+      body: JSON.stringify({ code }),
     }),
 
   // Trip & Days

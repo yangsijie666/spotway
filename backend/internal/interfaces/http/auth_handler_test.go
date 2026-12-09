@@ -1,12 +1,14 @@
 package http
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -34,8 +36,10 @@ func (s *stubOAuthProvider) FetchUserProfile(_ context.Context, _ string) (domai
 }
 
 type inMemoryAuthRepo struct {
-	users    map[uuid.UUID]*domain.User
-	sessions map[string]*domain.Session
+	users          map[uuid.UUID]*domain.User
+	sessions       map[string]*domain.Session
+	findSessionErr error
+	redeemErr      error
 }
 
 func (r *inMemoryAuthRepo) UpsertUserByOAuthIdentityWithDefaultTrip(_ context.Context, p domain.OAuthIdentityProfile, now time.Time) (*domain.User, error) {
@@ -58,6 +62,9 @@ func (r *inMemoryAuthRepo) CreateSession(_ context.Context, s *domain.Session) e
 	return nil
 }
 func (r *inMemoryAuthRepo) FindActiveSessionByTokenHash(_ context.Context, h string, now time.Time) (*domain.Session, *domain.User, error) {
+	if r.findSessionErr != nil {
+		return nil, nil, r.findSessionErr
+	}
 	s, ok := r.sessions[h]
 	if !ok || s.ValidateAt(now) != nil {
 		return nil, nil, domain.ErrUnauthorized
@@ -72,6 +79,15 @@ func (r *inMemoryAuthRepo) RevokeSessionByTokenHash(_ context.Context, h string,
 }
 func (r *inMemoryAuthRepo) PurgeExpiredSessionsBatch(_ context.Context, _ time.Time, _ int) (int64, error) {
 	return 0, nil
+}
+func (r *inMemoryAuthRepo) RedeemInviteCode(_ context.Context, userID uuid.UUID, _ string) error {
+	if r.redeemErr != nil {
+		return r.redeemErr
+	}
+	if u, ok := r.users[userID]; ok {
+		u.Activate(time.Now().UTC())
+	}
+	return nil
 }
 
 func TestAuthHandler_FullLoginMeLogoutAndErrorCodes(t *testing.T) {
@@ -234,5 +250,275 @@ func TestAuthHandler_FullLoginMeLogoutAndErrorCodes(t *testing.T) {
 	mux.ServeHTTP(rec, reqUpstream)
 	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "http://localhost:3000/?error=oauth_upstream_failed" {
 		t.Fatalf("expected 302 redirect to oauth_upstream_failed, got status=%d loc=%q", rec.Code, rec.Header().Get("Location"))
+	}
+}
+
+func TestResponse_InviteErrorCodesAndRequireSessionInfraFailure(t *testing.T) {
+	// 1. Verify writeDomainError maps invite errors & preserves 401/500 boundary
+	checkErr := func(err error, wantHTTP int, wantCode int) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		writeDomainError(rec, err)
+		if rec.Code != wantHTTP {
+			t.Fatalf("err %v: expected HTTP %d, got %d body=%s", err, wantHTTP, rec.Code, rec.Body.String())
+		}
+		var env map[string]any
+		if uErr := json.Unmarshal(rec.Body.Bytes(), &env); uErr != nil {
+			t.Fatalf("unmarshal response: %v", uErr)
+		}
+		if int(env["code"].(float64)) != wantCode {
+			t.Fatalf("err %v: expected code %d, got %v", err, wantCode, env["code"])
+		}
+	}
+
+	checkErr(domain.ErrInviteCodeInvalid, http.StatusBadRequest, CodeInviteCodeInvalid)
+	checkErr(domain.ErrInviteCodeUnavailable, http.StatusBadRequest, CodeInviteCodeUnavailable)
+	checkErr(domain.ErrUnauthorized, http.StatusUnauthorized, CodeUnauthorized)
+	checkErr(errors.New("pgbouncer timeout"), http.StatusInternalServerError, CodeInternalError)
+
+	// Verify CodeInviteRequired business error -> HTTP 403 code=20005
+	rec403 := httptest.NewRecorder()
+	writeBusinessError(rec403, CodeInviteRequired, "")
+	if rec403.Code != http.StatusForbidden {
+		t.Fatalf("expected HTTP 403 for CodeInviteRequired, got %d", rec403.Code)
+	}
+	var env403 map[string]any
+	_ = json.Unmarshal(rec403.Body.Bytes(), &env403)
+	if int(env403["code"].(float64)) != 20005 {
+		t.Fatalf("expected code 20005, got %v", env403["code"])
+	}
+
+	// 2. RequireSession returns 500/10500 on DB infra failure (NOT 401/20001) and /auth/me exposes only access_status
+	email, _ := domain.NewEmail("wait@spotway.app")
+	provider := &stubOAuthProvider{
+		profile: domain.OAuthIdentityProfile{
+			Provider:       domain.ProviderGitHub,
+			ProviderUserID: "100",
+			ProviderLogin:  "waituser",
+			DisplayName:    "排队用户",
+			VerifiedEmail:  email,
+		},
+	}
+	repo := &inMemoryAuthRepo{users: map[uuid.UUID]*domain.User{}, sessions: map[string]*domain.Session{}}
+	svc := appauth.NewService(repo, provider, appauth.Config{
+		AppBaseURL:       "http://localhost:8080",
+		FrontendBaseURL:  "http://localhost:3000",
+		OAuthStateSecret: "test-secret-32-bytes-hmac-key!!!",
+	})
+	handler := NewAuthHandler(svc, false)
+	router := NewRouter(RouterDeps{Auth: handler})
+
+	// Perform login to get a real session cookie
+	start, err := svc.StartGitHubLogin("/")
+	if err != nil {
+		t.Fatalf("StartGitHubLogin: %v", err)
+	}
+	cb, err := svc.CompleteGitHubCallback(context.Background(), "c1", start.Nonce, start.StateCookieValue)
+	if err != nil {
+		t.Fatalf("CompleteGitHubCallback: %v", err)
+	}
+	sessCookie := &http.Cookie{Name: SessionCookieName, Value: cb.SessionToken}
+
+	// /auth/me returns access_status="waitlisted" and NO activated_at
+	reqMe := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+	reqMe.AddCookie(sessCookie)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, reqMe)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /auth/me, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	var env map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &env)
+	data := env["data"].(map[string]any)
+	if data["access_status"] != "waitlisted" {
+		t.Fatalf("expected access_status=waitlisted, got %v", data["access_status"])
+	}
+	if _, hasAct := data["activated_at"]; hasAct {
+		t.Fatalf("/auth/me must NOT expose activated_at: %v", data)
+	}
+
+	// Simulate DB failure during session lookup -> 500 / 10500
+	repo.findSessionErr = errors.New("connection pool exhausted")
+	reqFail := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+	reqFail.AddCookie(sessCookie)
+	recFail := httptest.NewRecorder()
+	router.ServeHTTP(recFail, reqFail)
+	if recFail.Code != http.StatusInternalServerError {
+		t.Fatalf("expected HTTP 500 on DB error in RequireSession, got %d body=%s", recFail.Code, recFail.Body.String())
+	}
+	var envFail map[string]any
+	_ = json.Unmarshal(recFail.Body.Bytes(), &envFail)
+	if int(envFail["code"].(float64)) != CodeInternalError {
+		t.Fatalf("expected code 10500 on DB error, got %v", envFail["code"])
+	}
+}
+
+func TestAuthHandler_RequireActiveUserBlocksAll13RoutesAndAllowsLogout(t *testing.T) {
+	email, _ := domain.NewEmail("wait13@spotway.app")
+	provider := &stubOAuthProvider{
+		profile: domain.OAuthIdentityProfile{
+			Provider:       domain.ProviderGitHub,
+			ProviderUserID: "130",
+			ProviderLogin:  "wait13",
+			DisplayName:    "排队13路由",
+			VerifiedEmail:  email,
+		},
+	}
+	repo := &inMemoryAuthRepo{users: map[uuid.UUID]*domain.User{}, sessions: map[string]*domain.Session{}}
+	svc := appauth.NewService(repo, provider, appauth.Config{
+		AppBaseURL:       "http://localhost:8080",
+		FrontendBaseURL:  "http://localhost:3000",
+		OAuthStateSecret: "test-secret-32-bytes-hmac-key!!!",
+	})
+	router := NewRouter(RouterDeps{
+		Auth:  NewAuthHandler(svc, false),
+		Trip:  NewTripHandler(nil),
+		Media: NewMediaHandler(nil),
+		Place: NewPlaceHandler(nil),
+		Fx:    NewFxHandler(nil),
+	})
+
+	start, _ := svc.StartGitHubLogin("/")
+	cb, err := svc.CompleteGitHubCallback(context.Background(), "c1", start.Nonce, start.StateCookieValue)
+	if err != nil {
+		t.Fatalf("CompleteGitHubCallback: %v", err)
+	}
+	sessCookie := &http.Cookie{Name: SessionCookieName, Value: cb.SessionToken}
+
+	routes := []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/api/v1/trip"},
+		{http.MethodPatch, "/api/v1/trip"},
+		{http.MethodPatch, "/api/v1/trip/days/00000000-0000-0000-0000-000000000001"},
+		{http.MethodDelete, "/api/v1/trip/days/00000000-0000-0000-0000-000000000001"},
+		{http.MethodPost, "/api/v1/trip/items"},
+		{http.MethodPatch, "/api/v1/trip/items/00000000-0000-0000-0000-000000000001"},
+		{http.MethodDelete, "/api/v1/trip/items/00000000-0000-0000-0000-000000000001"},
+		{http.MethodPost, "/api/v1/trip/items/batch-schedule"},
+		{http.MethodPost, "/api/v1/media"},
+		{http.MethodGet, "/api/v1/media/00000000-0000-0000-0000-000000000001"},
+		{http.MethodGet, "/api/v1/places/search?q=kyoto"},
+		{http.MethodGet, "/api/v1/places/reverse?lat=35&lng=135"},
+		{http.MethodGet, "/api/v1/fx-rates"},
+	}
+
+	for _, rt := range routes {
+		req := httptest.NewRequest(rt.method, rt.path, nil)
+		req.AddCookie(sessCookie)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("%s %s: expected 403 for waitlisted user, got %d body=%s", rt.method, rt.path, rec.Code, rec.Body.String())
+		}
+		if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+			t.Fatalf("%s %s: expected application/json response, got %q", rt.method, rt.path, ct)
+		}
+		var env map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+			t.Fatalf("%s %s: invalid JSON body: %v", rt.method, rt.path, err)
+		}
+		if int(env["code"].(float64)) != CodeInviteRequired {
+			t.Fatalf("%s %s: expected code 20005, got %v", rt.method, rt.path, env["code"])
+		}
+	}
+
+	// Waitlisted user can still POST /api/v1/auth/logout cleanly
+	reqOut := httptest.NewRequest(http.MethodPost, "/api/v1/auth/logout", nil)
+	reqOut.AddCookie(sessCookie)
+	recOut := httptest.NewRecorder()
+	router.ServeHTTP(recOut, reqOut)
+	if recOut.Code != http.StatusOK {
+		t.Fatalf("expected 200 on waitlisted logout, got %d body=%s", recOut.Code, recOut.Body.String())
+	}
+}
+
+func TestAuthHandler_RedeemInviteAndRateLimit(t *testing.T) {
+	email, _ := domain.NewEmail("redeem@spotway.app")
+	provider := &stubOAuthProvider{
+		profile: domain.OAuthIdentityProfile{
+			Provider:       domain.ProviderGitHub,
+			ProviderUserID: "200",
+			ProviderLogin:  "redeem",
+			DisplayName:    "核销用户",
+			VerifiedEmail:  email,
+		},
+	}
+	repo := &inMemoryAuthRepo{users: map[uuid.UUID]*domain.User{}, sessions: map[string]*domain.Session{}}
+	svc := appauth.NewService(repo, provider, appauth.Config{
+		AppBaseURL:       "http://localhost:8080",
+		FrontendBaseURL:  "http://localhost:3000",
+		OAuthStateSecret: "test-secret-32-bytes-hmac-key!!!",
+	})
+	router := NewRouter(RouterDeps{Auth: NewAuthHandler(svc, false)})
+
+	start, _ := svc.StartGitHubLogin("/")
+	cb, err := svc.CompleteGitHubCallback(context.Background(), "c1", start.Nonce, start.StateCookieValue)
+	if err != nil {
+		t.Fatalf("CompleteGitHubCallback: %v", err)
+	}
+	sessCookie := &http.Cookie{Name: SessionCookieName, Value: cb.SessionToken}
+
+	postRedeem := func(body string, withCookie bool) (*httptest.ResponseRecorder, map[string]any) {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/invite/redeem", bytes.NewBufferString(body))
+		req.Header.Set("Content-Type", "application/json")
+		if withCookie {
+			req.AddCookie(sessCookie)
+		}
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		var env map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &env)
+		return rec, env
+	}
+
+	// 1. Unauthenticated -> 401/20001
+	rec, env := postRedeem(`{"code":"SPOT-2026-BETA"}`, false)
+	if rec.Code != http.StatusUnauthorized || int(env["code"].(float64)) != CodeUnauthorized {
+		t.Fatalf("expected 401/20001 unauthenticated, got %d %v", rec.Code, env)
+	}
+
+	// 2. Malformed JSON -> 400/10001 (uses 1 token)
+	rec, env = postRedeem(`{not-json`, true)
+	if rec.Code != http.StatusBadRequest || int(env["code"].(float64)) != CodeInvalidArgument {
+		t.Fatalf("expected 400/10001 malformed json, got %d %v", rec.Code, env)
+	}
+
+	// 3. Invalid / not-found code -> 400/20006 (uses token #2)
+	repo.redeemErr = domain.ErrInviteCodeNotFound
+	rec, env = postRedeem(`{"code":"SPOT-NOPE-0001"}`, true)
+	if rec.Code != http.StatusBadRequest || int(env["code"].(float64)) != CodeInviteCodeInvalid {
+		t.Fatalf("expected 400/20006 invalid code, got %d %v", rec.Code, env)
+	}
+
+	// 4. Unavailable code -> 400/20007 (uses token #3)
+	repo.redeemErr = domain.ErrInviteCodeUnavailable
+	rec, env = postRedeem(`{"code":"SPOT-FULL-0001"}`, true)
+	if rec.Code != http.StatusBadRequest || int(env["code"].(float64)) != CodeInviteCodeUnavailable {
+		t.Fatalf("expected 400/20007 unavailable code, got %d %v", rec.Code, env)
+	}
+
+	// 5. Valid code -> 200 code=0 data={"access_status":"active"} (uses token #4)
+	repo.redeemErr = nil
+	rec, env = postRedeem(`{"code":"  spot-2026-beta  "}`, true)
+	if rec.Code != http.StatusOK || int(env["code"].(float64)) != 0 {
+		t.Fatalf("expected 200/0 on valid redeem, got %d %v", rec.Code, env)
+	}
+	data := env["data"].(map[string]any)
+	if len(data) != 1 || data["access_status"] != "active" {
+		t.Fatalf("expected exact minimal data {access_status:active}, got %v", data)
+	}
+
+	// 6. Rate limit: 10 req/min per user (already used 4 tokens; 6 more succeed, 11th returns 429/10002)
+	for i := 5; i <= 10; i++ {
+		rec, _ = postRedeem(`{"code":"SPOT-2026-BETA"}`, true)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("request %d within 10/min limit failed: %d %s", i, rec.Code, rec.Body.String())
+		}
+	}
+	rec, env = postRedeem(`{"code":"SPOT-2026-BETA"}`, true)
+	if rec.Code != http.StatusTooManyRequests || int(env["code"].(float64)) != CodeRateLimited {
+		t.Fatalf("expected 429/10002 on 11th redeem request, got %d %v", rec.Code, env)
 	}
 }

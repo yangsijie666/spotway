@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -187,11 +188,38 @@ func TestFullBackendE2E_All17RoutesRealPG16AndS3(t *testing.T) {
 		return r, env
 	}
 
-	// 3. GET /api/v1/auth/me & GET /api/v1/trip (1 default day), then expand to 3 days
+	// 3. GET /api/v1/auth/me (waitlisted) -> redeem invite -> GET /api/v1/trip (1 default day), then expand to 3 days
 	rec, env := callAuthed(http.MethodGet, "/api/v1/auth/me", nil)
 	if rec.Code != http.StatusOK || env["data"].(map[string]any)["email"] != userEmail.String() {
 		t.Fatalf("/auth/me failed: %d %v", rec.Code, env)
 	}
+	if env["data"].(map[string]any)["access_status"] != "waitlisted" {
+		t.Fatalf("expected waitlisted access_status for new OAuth user, got %v", env["data"])
+	}
+	if _, hasAct := env["data"].(map[string]any)["activated_at"]; hasAct {
+		t.Fatalf("/auth/me must not expose activated_at: %v", env["data"])
+	}
+
+	// Activate via invite code redemption before calling workspace endpoints
+	inviteAdminRepo := postgres.NewInviteAdminRepository(pool)
+	e2eCode, err := domainAuth.NewInviteCode("SPOT-E2E-"+strings.ToUpper(uniq), 1, nil, "e2e", time.Now().UTC())
+	if err != nil {
+		t.Fatalf("NewInviteCode: %v", err)
+	}
+	if err := inviteAdminRepo.CreateInviteCodes(ctx, []*domainAuth.InviteCode{e2eCode}); err != nil {
+		t.Fatalf("CreateInviteCodes: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `DELETE FROM invite_redemptions WHERE invite_code_id = $1`, e2eCode.ID())
+		_, _ = pool.Exec(context.Background(), `DELETE FROM invite_codes WHERE id = $1`, e2eCode.ID())
+	})
+	rec, env = callAuthed(http.MethodPost, "/api/v1/auth/invite/redeem", map[string]any{
+		"code": e2eCode.Code(),
+	})
+	if rec.Code != http.StatusOK || env["data"].(map[string]any)["access_status"] != "active" {
+		t.Fatalf("redeem invite failed: %d %v", rec.Code, env)
+	}
+
 	rec, env = callAuthed(http.MethodGet, "/api/v1/trip", nil)
 	if rec.Code != http.StatusOK || len(env["data"].(map[string]any)["days"].([]any)) != 1 {
 		t.Fatalf("/trip failed: %d %v", rec.Code, env)
@@ -316,5 +344,196 @@ func TestFullBackendE2E_All17RoutesRealPG16AndS3(t *testing.T) {
 	rec, env = callAuthed(http.MethodGet, "/api/v1/trip", nil)
 	if rec.Code != http.StatusUnauthorized || int(env["code"].(float64)) != CodeUnauthorized {
 		t.Fatalf("expected 401 (20001) after logout, got %d %v", rec.Code, env)
+	}
+}
+
+func TestWaitlistRedeemAndTripAccessE2E(t *testing.T) {
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		dsn = "postgres://spotway:spotway_dev@localhost:6432/spotway?sslmode=disable"
+	}
+	ctx := context.Background()
+	pool, err := postgres.NewPool(ctx, dsn, 10)
+	if err != nil {
+		t.Skipf("postgres/pgbouncer unavailable at %s: %v", dsn, err)
+	}
+	defer pool.Close()
+
+	uniq := uuid.NewString()[:8]
+	upperUniq := strings.ToUpper(uniq)
+	userEmail, _ := domainAuth.NewEmail("wait-e2e-" + uniq + "@spotway.app")
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `DELETE FROM users WHERE email = $1`, userEmail.String())
+	})
+
+	oauthProvider := &stubOAuthProvider{
+		profile: domainAuth.OAuthIdentityProfile{
+			Provider:       domainAuth.ProviderGitHub,
+			ProviderUserID: "wait-e2e-" + uniq,
+			ProviderLogin:  "wait-e2e-" + uniq,
+			DisplayName:    "林屿 排队",
+			VerifiedEmail:  userEmail,
+			AvatarURL:      "https://avatars.example/wait.png",
+		},
+	}
+
+	authRepo := postgres.NewAuthRepository(pool)
+	inviteAdminRepo := postgres.NewInviteAdminRepository(pool)
+	tripRepo := postgres.NewTripRepository(pool)
+	mediaRepo := postgres.NewMediaRepository(pool)
+	fxRepo := postgres.NewFxRepository(pool)
+
+	tz, err := infraplace.NewTZFResolver()
+	if err != nil {
+		t.Fatalf("NewTZFResolver: %v", err)
+	}
+
+	authSvc := appauth.NewService(authRepo, oauthProvider, appauth.Config{
+		AppBaseURL:       "http://localhost:8080",
+		FrontendBaseURL:  "http://localhost:3000",
+		OAuthStateSecret: "waitlist-e2e-state-secret-32byte",
+	})
+	tripSvc := apptrip.NewService(tripRepo, mediaRepo, nil, tz)
+	mediaSvc := appmedia.NewService(mediaRepo, nil)
+	placeSvc := appplace.NewService(nil, nil, postgres.NewPlaceCacheRepository(pool), tz)
+	fxSvc := appfx.NewService(fxRepo, nil)
+
+	router := NewRouter(RouterDeps{
+		Health:        NewHealthHandler(pool),
+		Auth:          NewAuthHandler(authSvc, false),
+		Trip:          NewTripHandler(tripSvc),
+		Media:         NewMediaHandler(mediaSvc),
+		Place:         NewPlaceHandler(placeSvc),
+		Fx:            NewFxHandler(fxSvc),
+		AllowedOrigin: "http://localhost:3000",
+	})
+
+	doOAuthLogin := func() *http.Cookie {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/auth/github/login", nil))
+		if rec.Code != http.StatusFound {
+			t.Fatalf("login failed: %d", rec.Code)
+		}
+		loc, _ := url.Parse(rec.Header().Get("Location"))
+		var stateCookie *http.Cookie
+		for _, c := range rec.Result().Cookies() {
+			if c.Name == OAuthStateCookieName {
+				stateCookie = c
+			}
+		}
+		reqCB := httptest.NewRequest(http.MethodGet, "/api/v1/auth/github/callback?code=gho_ok&state="+url.QueryEscape(loc.Query().Get("state")), nil)
+		reqCB.AddCookie(stateCookie)
+		rec = httptest.NewRecorder()
+		router.ServeHTTP(rec, reqCB)
+		if rec.Code != http.StatusFound {
+			t.Fatalf("callback failed: %d %s", rec.Code, rec.Body.String())
+		}
+		for _, c := range rec.Result().Cookies() {
+			if c.Name == SessionCookieName {
+				return c
+			}
+		}
+		t.Fatalf("missing session cookie")
+		return nil
+	}
+
+	call := func(cookie *http.Cookie, method, path string, body any) (*httptest.ResponseRecorder, map[string]any) {
+		var buf bytes.Buffer
+		if body != nil {
+			_ = json.NewEncoder(&buf).Encode(body)
+		}
+		req := httptest.NewRequest(method, path, &buf)
+		req.Header.Set("Content-Type", "application/json")
+		if cookie != nil {
+			req.AddCookie(cookie)
+		}
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		var env map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &env)
+		return rec, env
+	}
+
+	// 1. OAuth login -> waitlisted user with default Day 1 trip already in DB
+	sess1 := doOAuthLogin()
+	rec, env := call(sess1, http.MethodGet, "/api/v1/auth/me", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /auth/me failed: %d %v", rec.Code, env)
+	}
+	meData := env["data"].(map[string]any)
+	if meData["access_status"] != "waitlisted" {
+		t.Fatalf("expected waitlisted, got %v", meData)
+	}
+	if _, hasAct := meData["activated_at"]; hasAct {
+		t.Fatalf("/auth/me must NOT include activated_at: %v", meData)
+	}
+
+	// 2. All workspace endpoints (including 302 media redirect) blocked with JSON 403/20005
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, "/api/v1/trip"},
+		{http.MethodGet, "/api/v1/media/00000000-0000-0000-0000-000000000001"},
+		{http.MethodPost, "/api/v1/media"},
+		{http.MethodGet, "/api/v1/places/search?q=kyoto"},
+		{http.MethodGet, "/api/v1/fx-rates"},
+	} {
+		rec, env = call(sess1, tc.method, tc.path, nil)
+		if rec.Code != http.StatusForbidden || int(env["code"].(float64)) != CodeInviteRequired {
+			t.Fatalf("%s %s: expected 403/20005, got %d %v", tc.method, tc.path, rec.Code, env)
+		}
+	}
+
+	// 3. Waitlisted user can logout cleanly
+	rec, env = call(sess1, http.MethodPost, "/api/v1/auth/logout", nil)
+	if rec.Code != http.StatusOK || env["data"].(map[string]any)["logged_out"] != true {
+		t.Fatalf("waitlisted logout failed: %d %v", rec.Code, env)
+	}
+
+	// 4. Re-login -> test invalid (400/20006), expired (400/20007), then valid mixed-case whitespace code (200)
+	sess2 := doOAuthLogin()
+	now := time.Now().UTC()
+	past := now.Add(-time.Hour)
+	future := now.Add(24 * time.Hour)
+	expiredCode, _ := domainAuth.NewInviteCode("SPOT-EXP-"+upperUniq, 1, &past, "expired", now)
+	validCode, _ := domainAuth.NewInviteCode("SPOT-GO-"+upperUniq, 1, &future, "valid", now)
+	if err := inviteAdminRepo.CreateInviteCodes(ctx, []*domainAuth.InviteCode{expiredCode, validCode}); err != nil {
+		t.Fatalf("seed invite codes: %v", err)
+	}
+	t.Cleanup(func() {
+		for _, id := range []uuid.UUID{expiredCode.ID(), validCode.ID()} {
+			_, _ = pool.Exec(context.Background(), `DELETE FROM invite_redemptions WHERE invite_code_id = $1`, id)
+			_, _ = pool.Exec(context.Background(), `DELETE FROM invite_codes WHERE id = $1`, id)
+		}
+	})
+
+	rec, env = call(sess2, http.MethodPost, "/api/v1/auth/invite/redeem", map[string]any{"code": "SPOT-NONE-9999"})
+	if rec.Code != http.StatusBadRequest || int(env["code"].(float64)) != CodeInviteCodeInvalid {
+		t.Fatalf("expected 400/20006 for invalid code, got %d %v", rec.Code, env)
+	}
+
+	rec, env = call(sess2, http.MethodPost, "/api/v1/auth/invite/redeem", map[string]any{"code": expiredCode.Code()})
+	if rec.Code != http.StatusBadRequest || int(env["code"].(float64)) != CodeInviteCodeUnavailable {
+		t.Fatalf("expected 400/20007 for expired code, got %d %v", rec.Code, env)
+	}
+
+	rec, env = call(sess2, http.MethodPost, "/api/v1/auth/invite/redeem", map[string]any{
+		"code": "  " + strings.ToLower(validCode.Code()) + " \t",
+	})
+	if rec.Code != http.StatusOK || int(env["code"].(float64)) != 0 {
+		t.Fatalf("expected 200 on valid redeem, got %d %v", rec.Code, env)
+	}
+	redeemData := env["data"].(map[string]any)
+	if len(redeemData) != 1 || redeemData["access_status"] != "active" {
+		t.Fatalf("expected minimal data {access_status:active}, got %v", redeemData)
+	}
+
+	// 5. Same session (no re-login) immediately unlocks GET /api/v1/trip with default Day 1
+	rec, env = call(sess2, http.MethodGet, "/api/v1/trip", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /trip right after redeem, got %d %v", rec.Code, env)
+	}
+	days := env["data"].(map[string]any)["days"].([]any)
+	if len(days) != 1 {
+		t.Fatalf("expected default Day 1 trip immediately available, got %d days", len(days))
 	}
 }

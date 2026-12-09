@@ -114,13 +114,16 @@ describe("WorkspaceShell (T10)", () => {
       new ApiError(API_ERROR_CODES.UNAUTHORIZED, "unauthorized", 401),
     );
     const getTripSpy = vi.spyOn(spotwayApi, "getTrip");
+    const onNavigate = vi.fn();
 
-    render(<WorkspaceShell />);
+    render(<WorkspaceShell onNavigate={onNavigate} />);
 
-    expect(await screen.findByRole("heading", { name: "登录 SpotWay" })).toBeInTheDocument();
-    const loginLink = screen.getByRole("link", { name: /使用 GitHub 登录/i });
-    expect(loginLink).toHaveAttribute(
-      "href",
+    expect(
+      await screen.findByRole("heading", { name: "登录账号" }),
+    ).toBeInTheDocument();
+    const loginBtn = screen.getByRole("button", { name: /使用 GitHub 登录/i });
+    fireEvent.click(loginBtn);
+    expect(onNavigate).toHaveBeenCalledWith(
       expect.stringContaining("/api/v1/auth/github/login"),
     );
     expect(getTripSpy).not.toHaveBeenCalled();
@@ -132,6 +135,7 @@ describe("WorkspaceShell (T10)", () => {
       display_name: "林屿",
       email: "linyu@example.com",
       avatar_url: "",
+      access_status: "active",
     });
     vi.spyOn(spotwayApi, "getTrip").mockResolvedValueOnce(makeSampleAggregate());
     vi.spyOn(spotwayApi, "getFxRates").mockResolvedValueOnce({
@@ -164,7 +168,7 @@ describe("WorkspaceShell (T10)", () => {
 
     await waitFor(() => {
       expect(logoutSpy).toHaveBeenCalledTimes(1);
-      expect(screen.getByRole("heading", { name: "登录 SpotWay" })).toBeInTheDocument();
+      expect(screen.getByRole("heading", { name: "登录账号" })).toBeInTheDocument();
     });
   });
 
@@ -174,6 +178,7 @@ describe("WorkspaceShell (T10)", () => {
       display_name: "林屿",
       email: "linyu@example.com",
       avatar_url: "",
+      access_status: "active",
     });
     vi.spyOn(spotwayApi, "getTrip").mockResolvedValueOnce(makeSampleAggregate());
     vi.spyOn(spotwayApi, "getFxRates").mockResolvedValueOnce({
@@ -262,6 +267,7 @@ describe("WorkspaceShell (T10)", () => {
       display_name: "林屿",
       email: "linyu@example.com",
       avatar_url: "",
+      access_status: "active",
     });
     vi.spyOn(spotwayApi, "getTrip").mockResolvedValueOnce(agg);
     vi.spyOn(spotwayApi, "getFxRates").mockResolvedValueOnce({
@@ -371,6 +377,7 @@ describe("WorkspaceShell (T10)", () => {
       display_name: "林屿",
       email: "linyu@example.com",
       avatar_url: "",
+      access_status: "active",
     });
     vi.spyOn(spotwayApi, "getTrip").mockResolvedValueOnce(agg);
     vi.spyOn(spotwayApi, "getFxRates").mockResolvedValueOnce({
@@ -511,6 +518,7 @@ describe("WorkspaceShell (T10)", () => {
       display_name: "林屿",
       email: "linyu@example.com",
       avatar_url: "",
+      access_status: "active",
     });
     vi.spyOn(spotwayApi, "getTrip").mockResolvedValueOnce(makeSampleAggregate());
     vi.spyOn(spotwayApi, "getFxRates").mockResolvedValueOnce({
@@ -634,6 +642,7 @@ describe("WorkspaceShell (T10)", () => {
       display_name: "林屿",
       email: "linyu@example.com",
       avatar_url: "",
+      access_status: "active",
     });
     vi.spyOn(spotwayApi, "getTrip").mockResolvedValueOnce(agg);
     vi.spyOn(spotwayApi, "getFxRates").mockResolvedValueOnce({
@@ -721,5 +730,210 @@ describe("WorkspaceShell (T10)", () => {
         suggested_duration_min: 240,
       });
     });
+  });
+
+  it("enters WaitlistView directly when access_status is waitlisted without calling getTrip or getFxRates", async () => {
+    vi.spyOn(spotwayApi, "getMe").mockResolvedValueOnce({
+      id: "u_wait",
+      display_name: "林屿",
+      email: "wait@spotway.app",
+      avatar_url: "",
+      access_status: "waitlisted",
+    });
+    const getTripSpy = vi.spyOn(spotwayApi, "getTrip");
+    const getFxSpy = vi.spyOn(spotwayApi, "getFxRates");
+
+    render(<WorkspaceShell />);
+
+    expect(
+      await screen.findByRole("heading", { name: "你已在排队名单中" }),
+    ).toBeInTheDocument();
+    expect(screen.getByText("wait@spotway.app")).toBeInTheDocument();
+    expect(getTripSpy).not.toHaveBeenCalled();
+    expect(getFxSpy).not.toHaveBeenCalled();
+  });
+
+  it("maps invite redemption errors (20006, 20007, 10002, 10500) and unlocks workspace directly on success", async () => {
+    vi.spyOn(spotwayApi, "getMe").mockResolvedValueOnce({
+      id: "u_wait",
+      display_name: "林屿",
+      email: "wait@spotway.app",
+      avatar_url: "",
+      access_status: "waitlisted",
+    });
+    const redeemSpy = vi
+      .spyOn(spotwayApi, "redeemInviteCode")
+      .mockRejectedValueOnce(
+        new ApiError(API_ERROR_CODES.INVITE_CODE_INVALID, "invalid", 400),
+      )
+      .mockRejectedValueOnce(
+        new ApiError(API_ERROR_CODES.INVITE_CODE_UNAVAILABLE, "expired", 400),
+      )
+      .mockRejectedValueOnce(
+        new ApiError(API_ERROR_CODES.RATE_LIMITED, "rate limited", 429),
+      )
+      .mockRejectedValueOnce(
+        new ApiError(API_ERROR_CODES.INTERNAL_ERROR, "db error", 500),
+      )
+      .mockResolvedValueOnce({ access_status: "active" });
+
+    const getTripSpy = vi
+      .spyOn(spotwayApi, "getTrip")
+      .mockResolvedValueOnce(makeSampleAggregate());
+    vi.spyOn(spotwayApi, "getFxRates").mockResolvedValueOnce({
+      rates_to_cny: {
+        CNY: 1,
+        JPY: 0.048,
+        USD: 7.25,
+        EUR: 7.85,
+        HKD: 0.93,
+        THB: 0.21,
+        KRW: 0.0053,
+      },
+    });
+
+    render(<WorkspaceShell initialView="guide" />);
+    await screen.findByRole("heading", { name: "你已在排队名单中" });
+
+    const input = screen.getByRole("textbox", { name: "邀请码" });
+    const submit = screen.getByRole("button", { name: "立即解锁进入" });
+
+    // 20006 -> invalid
+    fireEvent.change(input, { target: { value: "spot-bad1" } });
+    fireEvent.click(submit);
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "邀请码无效，请核对后重试",
+    );
+
+    // 20007 -> unavailable
+    fireEvent.change(input, { target: { value: "spot-exp1" } });
+    fireEvent.click(submit);
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "该邀请码已过期或已用完",
+    );
+
+    // 10002 -> rate limited
+    fireEvent.change(input, { target: { value: "spot-lim1" } });
+    fireEvent.click(submit);
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "尝试过于频繁，请稍后再试",
+    );
+
+    // 10500 -> server error
+    fireEvent.change(input, { target: { value: "spot-err1" } });
+    fireEvent.click(submit);
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "服务暂时不可用，请稍后重试",
+    );
+
+    // Success -> shows verified state ("验证通过，正在进入…"), then hydrates workspace and shows success toast
+    fireEvent.change(input, { target: { value: "  spot-2026-beta  " } });
+    fireEvent.click(submit);
+
+    expect(
+      await screen.findByText("验证通过，正在进入…"),
+    ).toBeInTheDocument();
+
+    await waitFor(() => {
+      expect(redeemSpy).toHaveBeenLastCalledWith("SPOT-2026-BETA");
+      expect(getTripSpy).toHaveBeenCalledTimes(1);
+      expect(screen.getByText("邀请码验证通过，欢迎使用标点旅行")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "账号：林屿" })).toBeInTheDocument();
+    });
+  });
+
+  it("signs out inline from WaitlistView back to LoginView with toast", async () => {
+    vi.spyOn(spotwayApi, "getMe").mockResolvedValueOnce({
+      id: "u_wait",
+      display_name: "林屿",
+      email: "wait@spotway.app",
+      avatar_url: "",
+      access_status: "waitlisted",
+    });
+    const logoutSpy = vi
+      .spyOn(spotwayApi, "logout")
+      .mockResolvedValueOnce({ logged_out: true });
+
+    render(<WorkspaceShell />);
+    await screen.findByRole("heading", { name: "你已在排队名单中" });
+
+    fireEvent.click(screen.getByRole("button", { name: "退出登录" }));
+
+    await waitFor(() => {
+      expect(logoutSpy).toHaveBeenCalledTimes(1);
+      expect(screen.getByRole("heading", { name: "登录账号" })).toBeInTheDocument();
+      expect(screen.getByText("已退出登录")).toBeInTheDocument();
+    });
+  });
+
+  it("shows AuthErrorView on 500/10500 without kicking to LoginView and recovers on retry", async () => {
+    vi.spyOn(spotwayApi, "getMe")
+      .mockRejectedValueOnce(
+        new ApiError(API_ERROR_CODES.INTERNAL_ERROR, "internal server error", 500),
+      )
+      .mockResolvedValueOnce({
+        id: "u1",
+        display_name: "林屿",
+        email: "linyu@example.com",
+        avatar_url: "",
+        access_status: "active",
+      });
+    vi.spyOn(spotwayApi, "getTrip").mockResolvedValueOnce(makeSampleAggregate());
+    vi.spyOn(spotwayApi, "getFxRates").mockResolvedValueOnce({
+      rates_to_cny: {
+        CNY: 1,
+        JPY: 0.048,
+        USD: 7.25,
+        EUR: 7.85,
+        HKD: 0.93,
+        THB: 0.21,
+        KRW: 0.0053,
+      },
+    });
+
+    render(<WorkspaceShell initialView="guide" />);
+
+    expect(
+      await screen.findByRole("heading", { name: "暂时无法连接服务" }),
+    ).toBeInTheDocument();
+    const alert = screen.getByRole("alert");
+    expect(alert.textContent).not.toMatch(/internal server error/i);
+    expect(alert).toHaveTextContent("服务暂时不可用，未能获取账号状态，请稍后重试。");
+
+    fireEvent.click(screen.getByRole("button", { name: "重新加载" }));
+
+    expect(
+      await screen.findByRole("button", { name: "账号：林屿" }),
+    ).toBeInTheDocument();
+  });
+
+  it("falls back to WaitlistView if a workspace API returns 403/20005", async () => {
+    vi.spyOn(spotwayApi, "getMe").mockResolvedValueOnce({
+      id: "u1",
+      display_name: "林屿",
+      email: "linyu@example.com",
+      avatar_url: "",
+      access_status: "active",
+    });
+    vi.spyOn(spotwayApi, "getTrip").mockRejectedValueOnce(
+      new ApiError(API_ERROR_CODES.INVITE_REQUIRED, "invite required", 403),
+    );
+    vi.spyOn(spotwayApi, "getFxRates").mockResolvedValueOnce({
+      rates_to_cny: {
+        CNY: 1,
+        JPY: 0.048,
+        USD: 7.25,
+        EUR: 7.85,
+        HKD: 0.93,
+        THB: 0.21,
+        KRW: 0.0053,
+      },
+    });
+
+    render(<WorkspaceShell />);
+
+    expect(
+      await screen.findByRole("heading", { name: "你已在排队名单中" }),
+    ).toBeInTheDocument();
   });
 });

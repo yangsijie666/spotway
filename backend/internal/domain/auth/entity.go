@@ -8,8 +8,10 @@ import (
 )
 
 const (
-	SessionTTL     = 30 * 24 * time.Hour
-	ProviderGitHub = "github"
+	SessionTTL             = 30 * 24 * time.Hour
+	ProviderGitHub         = "github"
+	AccessStatusWaitlisted = "waitlisted"
+	AccessStatusActive     = "active"
 )
 
 // Email is a normalized, lowercase, non-empty verified email value object.
@@ -39,6 +41,7 @@ type User struct {
 	email       Email
 	displayName string
 	avatarURL   string
+	activatedAt *time.Time
 	createdAt   time.Time
 	updatedAt   time.Time
 }
@@ -66,7 +69,7 @@ func NewUser(rawEmail, displayName, avatarURL string, now time.Time) (*User, err
 	}, nil
 }
 
-func RehydrateUser(id uuid.UUID, rawEmail, displayName, avatarURL string, createdAt, updatedAt time.Time) (*User, error) {
+func RehydrateUser(id uuid.UUID, rawEmail, displayName, avatarURL string, createdAt, updatedAt time.Time, activatedAt *time.Time) (*User, error) {
 	if id == uuid.Nil {
 		return nil, ErrUserNotFound
 	}
@@ -74,11 +77,17 @@ func RehydrateUser(id uuid.UUID, rawEmail, displayName, avatarURL string, create
 	if err != nil {
 		return nil, err
 	}
+	var actCopy *time.Time
+	if activatedAt != nil {
+		t := activatedAt.UTC()
+		actCopy = &t
+	}
 	return &User{
 		id:          id,
 		email:       email,
 		displayName: normalizeDisplayName(displayName, email),
 		avatarURL:   strings.TrimSpace(avatarURL),
+		activatedAt: actCopy,
 		createdAt:   createdAt.UTC(),
 		updatedAt:   updatedAt.UTC(),
 	}, nil
@@ -103,6 +112,37 @@ func (u *User) DisplayName() string  { return u.displayName }
 func (u *User) AvatarURL() string    { return u.avatarURL }
 func (u *User) CreatedAt() time.Time { return u.createdAt }
 func (u *User) UpdatedAt() time.Time { return u.updatedAt }
+
+func (u *User) ActivatedAt() *time.Time {
+	if u == nil || u.activatedAt == nil {
+		return nil
+	}
+	t := *u.activatedAt
+	return &t
+}
+
+func (u *User) IsActive() bool {
+	return u != nil && u.activatedAt != nil
+}
+
+func (u *User) AccessStatus() string {
+	if u.IsActive() {
+		return AccessStatusActive
+	}
+	return AccessStatusWaitlisted
+}
+
+func (u *User) Activate(at time.Time) {
+	if u == nil || u.activatedAt != nil {
+		return
+	}
+	if at.IsZero() {
+		at = time.Now().UTC()
+	}
+	t := at.UTC()
+	u.activatedAt = &t
+	u.updatedAt = t
+}
 
 // UserIdentity binds an external identity provider account to a User.
 type UserIdentity struct {

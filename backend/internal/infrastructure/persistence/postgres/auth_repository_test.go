@@ -69,6 +69,9 @@ func TestAuthRepository_EmailMergeIdentityStabilityAndDefaultTrip(t *testing.T) 
 	if err != nil {
 		t.Fatalf("first upsert failed: %v", err)
 	}
+	if u1.IsActive() || u1.AccessStatus() != domain.AccessStatusWaitlisted {
+		t.Fatalf("expected newly created OAuth user to be waitlisted, got status=%q activatedAt=%v", u1.AccessStatus(), u1.ActivatedAt())
+	}
 
 	var tripCount, dayCount int
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM trips WHERE owner_user_id = $1`, u1.ID()).Scan(&tripCount); err != nil {
@@ -88,7 +91,13 @@ func TestAuthRepository_EmailMergeIdentityStabilityAndDefaultTrip(t *testing.T) 
 		t.Fatalf("expected 1 default trip_day created, got %d", dayCount)
 	}
 
-	// 2. Another OAuth provider with same verified email merges to SAME users.id without duplicating trip
+	// Activate u1 in DB and verify subsequent OAuth upserts, FindUserByID, and session lookup preserve activated_at
+	activatedAt := now.Add(30 * time.Second)
+	if _, err := pool.Exec(ctx, `UPDATE users SET activated_at = $2 WHERE id = $1`, u1.ID(), activatedAt); err != nil {
+		t.Fatalf("mark user active: %v", err)
+	}
+
+	// 2. Another OAuth provider with same verified email merges to SAME users.id without duplicating trip or clearing activated_at
 	u2, err := repo.UpsertUserByOAuthIdentityWithDefaultTrip(ctx, domain.OAuthIdentityProfile{
 		Provider:       "google",
 		ProviderUserID: "goog-" + uniq,
@@ -103,8 +112,11 @@ func TestAuthRepository_EmailMergeIdentityStabilityAndDefaultTrip(t *testing.T) 
 	if u2.ID() != u1.ID() {
 		t.Fatalf("expected same verified email to merge to user %s, got %s", u1.ID(), u2.ID())
 	}
+	if !u2.IsActive() || u2.ActivatedAt() == nil || !u2.ActivatedAt().Equal(activatedAt) {
+		t.Fatalf("expected email-merge upsert to preserve activated_at=%v, got %v", activatedAt, u2.ActivatedAt())
+	}
 
-	// 3. User later changes GitHub email -> still matches (github, ghUID) without splitting user
+	// 3. User later changes GitHub email -> still matches (github, ghUID) without splitting user or clearing activated_at
 	emailChanged, _ := domain.NewEmail("changed-" + uniq + "@spotway.app")
 	u3, err := repo.UpsertUserByOAuthIdentityWithDefaultTrip(ctx, domain.OAuthIdentityProfile{
 		Provider:       domain.ProviderGitHub,
@@ -120,6 +132,17 @@ func TestAuthRepository_EmailMergeIdentityStabilityAndDefaultTrip(t *testing.T) 
 	if u3.ID() != u1.ID() {
 		t.Fatalf("expected identity lookup to preserve user %s when GitHub email changes, got %s", u1.ID(), u3.ID())
 	}
+	if !u3.IsActive() || u3.ActivatedAt() == nil || !u3.ActivatedAt().Equal(activatedAt) {
+		t.Fatalf("expected identity-match upsert to preserve activated_at=%v, got %v", activatedAt, u3.ActivatedAt())
+	}
+
+	foundUser, err := repo.FindUserByID(ctx, u1.ID())
+	if err != nil {
+		t.Fatalf("FindUserByID failed: %v", err)
+	}
+	if !foundUser.IsActive() || foundUser.ActivatedAt() == nil || !foundUser.ActivatedAt().Equal(activatedAt) {
+		t.Fatalf("expected FindUserByID to return activated_at=%v, got %v", activatedAt, foundUser.ActivatedAt())
+	}
 
 	// 4. Session lifecycle + batch purge
 	hash := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"[:56] + uniq
@@ -133,6 +156,9 @@ func TestAuthRepository_EmailMergeIdentityStabilityAndDefaultTrip(t *testing.T) 
 	gotSess, gotUser, err := repo.FindActiveSessionByTokenHash(ctx, hash, now.Add(time.Hour))
 	if err != nil || gotSess.ID() != sess.ID() || gotUser.ID() != u1.ID() {
 		t.Fatalf("FindActiveSessionByTokenHash failed: sess=%v user=%v err=%v", gotSess, gotUser, err)
+	}
+	if !gotUser.IsActive() || gotUser.ActivatedAt() == nil || !gotUser.ActivatedAt().Equal(activatedAt) {
+		t.Fatalf("expected session lookup to return activated_at=%v, got %v", activatedAt, gotUser.ActivatedAt())
 	}
 	if err := repo.RevokeSessionByTokenHash(ctx, hash, now.Add(2*time.Hour)); err != nil {
 		t.Fatalf("RevokeSessionByTokenHash failed: %v", err)

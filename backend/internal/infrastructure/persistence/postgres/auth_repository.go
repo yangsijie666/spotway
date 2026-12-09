@@ -40,14 +40,15 @@ func (r *AuthRepository) UpsertUserByOAuthIdentityWithDefaultTrip(
 	var userID uuid.UUID
 	var rawEmail, displayName, avatarURL string
 	var createdAt, updatedAt time.Time
+	var activatedAt *time.Time
 
 	err = tx.QueryRow(ctx, `
-		SELECT u.id, u.email, u.display_name, u.avatar_url, u.created_at, u.updated_at
+		SELECT u.id, u.email, u.display_name, u.avatar_url, u.created_at, u.updated_at, u.activated_at
 		FROM user_identities ui
 		JOIN users u ON u.id = ui.user_id
 		WHERE ui.provider = $1 AND ui.provider_user_id = $2
 	`, profile.Provider, profile.ProviderUserID).Scan(
-		&userID, &rawEmail, &displayName, &avatarURL, &createdAt, &updatedAt,
+		&userID, &rawEmail, &displayName, &avatarURL, &createdAt, &updatedAt, &activatedAt,
 	)
 
 	candidate, errUser := domain.NewUser(profile.VerifiedEmail.String(), profile.DisplayName, profile.AvatarURL, now)
@@ -61,9 +62,9 @@ func (r *AuthRepository) UpsertUserByOAuthIdentityWithDefaultTrip(
 			UPDATE users
 			SET display_name = $2, avatar_url = $3, updated_at = $4
 			WHERE id = $1
-			RETURNING id, email, display_name, avatar_url, created_at, updated_at
+			RETURNING id, email, display_name, avatar_url, created_at, updated_at, activated_at
 		`, userID, candidate.DisplayName(), candidate.AvatarURL(), now).Scan(
-			&userID, &rawEmail, &displayName, &avatarURL, &createdAt, &updatedAt,
+			&userID, &rawEmail, &displayName, &avatarURL, &createdAt, &updatedAt, &activatedAt,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("update existing user by identity: %w", err)
@@ -84,9 +85,9 @@ func (r *AuthRepository) UpsertUserByOAuthIdentityWithDefaultTrip(
 			SET display_name = EXCLUDED.display_name,
 			    avatar_url   = EXCLUDED.avatar_url,
 			    updated_at   = EXCLUDED.updated_at
-			RETURNING id, email, display_name, avatar_url, created_at, updated_at
+			RETURNING id, email, display_name, avatar_url, created_at, updated_at, activated_at
 		`, candidate.ID(), candidate.Email().String(), candidate.DisplayName(), candidate.AvatarURL(), now).Scan(
-			&userID, &rawEmail, &displayName, &avatarURL, &createdAt, &updatedAt,
+			&userID, &rawEmail, &displayName, &avatarURL, &createdAt, &updatedAt, &activatedAt,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("upsert user by email: %w", err)
@@ -148,26 +149,27 @@ func (r *AuthRepository) UpsertUserByOAuthIdentityWithDefaultTrip(
 		return nil, fmt.Errorf("commit auth upsert tx: %w", err)
 	}
 
-	return domain.RehydrateUser(userID, rawEmail, displayName, avatarURL, createdAt, updatedAt)
+	return domain.RehydrateUser(userID, rawEmail, displayName, avatarURL, createdAt, updatedAt, activatedAt)
 }
 
 func (r *AuthRepository) FindUserByID(ctx context.Context, userID uuid.UUID) (*domain.User, error) {
 	var id uuid.UUID
 	var email, displayName, avatarURL string
 	var createdAt, updatedAt time.Time
+	var activatedAt *time.Time
 
 	err := r.pool.QueryRow(ctx, `
-		SELECT id, email, display_name, avatar_url, created_at, updated_at
+		SELECT id, email, display_name, avatar_url, created_at, updated_at, activated_at
 		FROM users
 		WHERE id = $1
-	`, userID).Scan(&id, &email, &displayName, &avatarURL, &createdAt, &updatedAt)
+	`, userID).Scan(&id, &email, &displayName, &avatarURL, &createdAt, &updatedAt, &activatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, domain.ErrUserNotFound
 	}
 	if err != nil {
 		return nil, fmt.Errorf("find user by id: %w", err)
 	}
-	return domain.RehydrateUser(id, email, displayName, avatarURL, createdAt, updatedAt)
+	return domain.RehydrateUser(id, email, displayName, avatarURL, createdAt, updatedAt, activatedAt)
 }
 
 func (r *AuthRepository) CreateSession(ctx context.Context, session *domain.Session) error {
@@ -193,17 +195,18 @@ func (r *AuthRepository) FindActiveSessionByTokenHash(ctx context.Context, token
 		avatarURL       string
 		uCreatedAt      time.Time
 		uUpdatedAt      time.Time
+		uActivatedAt    *time.Time
 	)
 
 	err := r.pool.QueryRow(ctx, `
 		SELECT s.id, s.user_id, s.token_hash, s.expires_at, s.revoked_at, s.created_at,
-		       u.email, u.display_name, u.avatar_url, u.created_at, u.updated_at
+		       u.email, u.display_name, u.avatar_url, u.created_at, u.updated_at, u.activated_at
 		FROM user_sessions s
 		JOIN users u ON u.id = s.user_id
 		WHERE s.token_hash = $1 AND s.revoked_at IS NULL AND s.expires_at > $2
 	`, tokenHash, now.UTC()).Scan(
 		&sID, &uID, &sHash, &expiresAt, &revokedAt, &sCreatedAt,
-		&email, &displayName, &avatarURL, &uCreatedAt, &uUpdatedAt,
+		&email, &displayName, &avatarURL, &uCreatedAt, &uUpdatedAt, &uActivatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil, domain.ErrUnauthorized
@@ -219,7 +222,7 @@ func (r *AuthRepository) FindActiveSessionByTokenHash(ctx context.Context, token
 	if err := sess.ValidateAt(now); err != nil {
 		return nil, nil, domain.ErrUnauthorized
 	}
-	user, err := domain.RehydrateUser(uID, email, displayName, avatarURL, uCreatedAt, uUpdatedAt)
+	user, err := domain.RehydrateUser(uID, email, displayName, avatarURL, uCreatedAt, uUpdatedAt, uActivatedAt)
 	if err != nil {
 		return nil, nil, err
 	}
