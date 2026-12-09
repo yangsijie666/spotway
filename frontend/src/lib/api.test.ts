@@ -1,0 +1,157 @@
+import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
+import {
+  ApiError,
+  API_ERROR_CODES,
+  generateUUIDv7,
+  spotwayApi,
+} from "./api";
+
+describe("spotwayApi contract", () => {
+  const fetchMock = vi.fn();
+
+  beforeEach(() => {
+    vi.stubGlobal("fetch", fetchMock);
+    fetchMock.mockReset();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("unwraps standard code=0 envelope and sends credentials: include", async () => {
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          code: 0,
+          msg: "",
+          data: {
+            id: "0194e1a0-0000-7000-8000-000000000001",
+            display_name: "林屿",
+            email: "linyu@spotway.app",
+            avatar_url: "",
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+
+    const me = await spotwayApi.getMe();
+    expect(me.email).toBe("linyu@spotway.app");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toMatch(/\/api\/v1\/auth\/me$/);
+    expect(init.credentials).toBe("include");
+  });
+
+  it("throws typed ApiError on non-zero business code (20001 unauthorized)", async () => {
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          code: 20001,
+          msg: "authentication required",
+          data: null,
+        }),
+        { status: 401, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+
+    try {
+      await spotwayApi.getMe();
+      expect.fail("expected ApiError");
+    } catch (err) {
+      expect(err).toBeInstanceOf(ApiError);
+      const apiErr = err as ApiError;
+      expect(apiErr.code).toBe(API_ERROR_CODES.UNAUTHORIZED);
+      expect(apiErr.httpStatus).toBe(401);
+      expect(apiErr.isUnauthorized()).toBe(true);
+    }
+  });
+
+  it("uploads multipart FormData without hard-setting Content-Type", async () => {
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          code: 0,
+          msg: "",
+          data: {
+            id: "0194e1a0-0000-7000-8000-000000000901",
+            url: "https://cdn.example/img.jpg",
+            mime_type: "image/jpeg",
+            size_bytes: 1200,
+          },
+        }),
+        { status: 201 },
+      ),
+    );
+
+    const file = new Blob(["img"], { type: "image/jpeg" });
+    const uploaded = await spotwayApi.uploadMedia(file, "cover.jpg");
+    expect(uploaded.id).toBe("0194e1a0-0000-7000-8000-000000000901");
+
+    const [, init] = fetchMock.mock.calls[0];
+    expect(init.method).toBe("POST");
+    expect(init.credentials).toBe("include");
+    expect(init.body).toBeInstanceOf(FormData);
+    const headers = new Headers(init.headers);
+    expect(headers.has("Content-Type")).toBe(false);
+  });
+
+  it("preserves three-state PATCH semantics (omitted absent, explicit null sent)", async () => {
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          code: 0,
+          msg: "",
+          data: {
+            id: "item-1",
+            category: "food",
+            name: "猪一",
+            day_id: null,
+            checkout_day_id: null,
+            main_location: null,
+            destination_location: null,
+            open_slots: [],
+            closed_days: [],
+            policy_check_in_time: "",
+            policy_check_out_time: "",
+            planned_start_time: "",
+            planned_end_time: "",
+            suggested_duration_min: null,
+            rating: null,
+            per_capita: null,
+            estimated_spend: null,
+            backup_locations: [],
+            cover_media_id: null,
+            content_blocks: [],
+            version: 2,
+            created_at: "2026-12-08T00:00:00Z",
+            updated_at: "2026-12-08T00:00:00Z",
+          },
+        }),
+        { status: 200 },
+      ),
+    );
+
+    await spotwayApi.patchItem("item-1", {
+      version: 1,
+      name: "猪一",
+      day_id: null,
+    });
+
+    const [, init] = fetchMock.mock.calls[0];
+    const sent = JSON.parse(init.body as string) as Record<string, unknown>;
+    expect(sent).toEqual({ version: 1, name: "猪一", day_id: null });
+    expect("content_blocks" in sent).toBe(false);
+    expect("per_capita" in sent).toBe(false);
+  });
+
+  it("generates valid RFC 9562 UUIDv7 identifiers", () => {
+    const id1 = generateUUIDv7();
+    const id2 = generateUUIDv7();
+    const v7Regex =
+      /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+    expect(id1).toMatch(v7Regex);
+    expect(id2).toMatch(v7Regex);
+    expect(id1).not.toBe(id2);
+  });
+});

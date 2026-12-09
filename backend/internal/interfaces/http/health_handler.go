@@ -19,18 +19,18 @@ func NewHealthHandler(db DBPinger) *HealthHandler {
 }
 
 func (h *HealthHandler) Check(w http.ResponseWriter, r *http.Request) {
-	dbStatus := "ok"
 	if h.db != nil {
 		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 		defer cancel()
 		if err := h.db.Ping(ctx); err != nil {
-			dbStatus = "unreachable"
+			writeError(w, http.StatusServiceUnavailable, CodeInternalError, "database unreachable")
+			return
 		}
 	}
 
 	writeJSON(w, http.StatusOK, map[string]string{
 		"service":  "spotway-backend",
 		"status":   "ok",
-		"database": dbStatus,
+		"database": "ok",
 	})
 }

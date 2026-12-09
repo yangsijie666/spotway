@@ -1,0 +1,14 @@
+package auth
+
+import "errors"
+
+var (
+	ErrInvalidOAuthState     = errors.New("invalid or expired oauth state")
+	ErrVerifiedEmailRequired = errors.New("verified email address is required")
+	ErrSessionExpired        = errors.New("session expired")
+	ErrSessionRevoked        = errors.New("session revoked")
+	ErrUnauthorized          = errors.New("authentication required")
+	ErrForbidden             = errors.New("access forbidden")
+	ErrUserNotFound          = errors.New("user not found")
+	ErrInvalidIdentity       = errors.New("invalid oauth identity")
+)

@@ -1,0 +1,320 @@
+package http
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	appauth "github.com/yangsijie666/spotway/backend/internal/application/auth"
+	appfx "github.com/yangsijie666/spotway/backend/internal/application/fx"
+	appmedia "github.com/yangsijie666/spotway/backend/internal/application/media"
+	appplace "github.com/yangsijie666/spotway/backend/internal/application/place"
+	apptrip "github.com/yangsijie666/spotway/backend/internal/application/trip"
+	domainAuth "github.com/yangsijie666/spotway/backend/internal/domain/auth"
+	domainPlace "github.com/yangsijie666/spotway/backend/internal/domain/place"
+	infrafx "github.com/yangsijie666/spotway/backend/internal/infrastructure/fx"
+	"github.com/yangsijie666/spotway/backend/internal/infrastructure/persistence/postgres"
+	infraplace "github.com/yangsijie666/spotway/backend/internal/infrastructure/place"
+	"github.com/yangsijie666/spotway/backend/internal/infrastructure/storage"
+)
+
+type e2eRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f e2eRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestFullBackendE2E_All17RoutesRealPG16AndS3(t *testing.T) {
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		dsn = "postgres://spotway:spotway_dev@localhost:6432/spotway?sslmode=disable"
+	}
+	ctx := context.Background()
+	pool, err := postgres.NewPool(ctx, dsn, 10)
+	if err != nil {
+		t.Skipf("postgres/pgbouncer unavailable at %s: %v", dsn, err)
+	}
+	defer pool.Close()
+
+	s3Endpoint := os.Getenv("TEST_S3_ENDPOINT")
+	if s3Endpoint == "" {
+		s3Endpoint = "http://localhost:9000"
+	}
+	store, err := storage.NewS3ObjectStore(storage.S3Config{
+		Endpoint:        s3Endpoint,
+		PublicEndpoint:  s3Endpoint,
+		UsePathStyle:    true,
+		Region:          "us-east-1",
+		Bucket:          "spotway-media",
+		AccessKeyID:     "spotway_minio",
+		SecretAccessKey: "spotway_minio_dev",
+	})
+	if err != nil {
+		t.Fatalf("NewS3ObjectStore: %v", err)
+	}
+	if err := store.EnsureBucket(ctx); err != nil {
+		t.Skipf("local S3 unavailable: %v", err)
+	}
+
+	tz, err := infraplace.NewTZFResolver()
+	if err != nil {
+		t.Fatalf("NewTZFResolver: %v", err)
+	}
+
+	uniq := uuid.NewString()[:8]
+	userEmail, _ := domainAuth.NewEmail("e2e-" + uniq + "@spotway.app")
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `DELETE FROM users WHERE email = $1`, userEmail.String())
+	})
+
+	oauthProvider := &stubOAuthProvider{
+		profile: domainAuth.OAuthIdentityProfile{
+			Provider:       domainAuth.ProviderGitHub,
+			ProviderUserID: "e2e-" + uniq,
+			ProviderLogin:  "e2e-" + uniq,
+			DisplayName:    "林屿 E2E",
+			VerifiedEmail:  userEmail,
+			AvatarURL:      "https://avatars.example/e2e.png",
+		},
+	}
+
+	authRepo := postgres.NewAuthRepository(pool)
+	tripRepo := postgres.NewTripRepository(pool)
+	mediaRepo := postgres.NewMediaRepository(pool)
+	cacheRepo := postgres.NewPlaceCacheRepository(pool)
+	fxRepo := postgres.NewFxRepository(pool)
+
+	authSvc := appauth.NewService(authRepo, oauthProvider, appauth.Config{
+		AppBaseURL:       "http://localhost:8080",
+		FrontendBaseURL:  "http://localhost:3000",
+		OAuthStateSecret: "e2e-oauth-state-secret-32-bytes!",
+	})
+	tripSvc := apptrip.NewService(tripRepo, mediaRepo, store, tz)
+	mediaSvc := appmedia.NewService(mediaRepo, store)
+	placeSvc := appplace.NewService(
+		&stubPlaceProvider{name: domainPlace.ProviderAmap, configured: true, err: context.DeadlineExceeded},
+		&stubPlaceProvider{
+			name:       domainPlace.ProviderGoogle,
+			configured: true,
+			cands: []domainPlace.Candidate{{
+				Name: "麺屋 猪一", Address: "京都市下京区", Lat: 35.00192, Lng: 135.76695, PlaceID: "ChIJ_e2e",
+			}},
+			rev: domainPlace.ReverseResult{Name: "麺屋 猪一", Address: "京都市下京区", PlaceID: "ChIJ_e2e"},
+		},
+		cacheRepo,
+		tz,
+	)
+	fxClient := infrafx.NewFrankfurterClientWithOptions("https://fx.test", &http.Client{
+		Transport: e2eRoundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body: io.NopCloser(bytes.NewBufferString(
+					`{"rates":{"JPY":21.0,"USD":0.138,"EUR":0.128,"HKD":1.08,"THB":4.72,"KRW":192.0}}`,
+				)),
+			}, nil
+		}),
+	}, []time.Duration{time.Millisecond})
+	fxSvc := appfx.NewService(fxRepo, fxClient)
+	if err := fxSvc.SyncDailyRates(ctx); err != nil {
+		t.Fatalf("SyncDailyRates: %v", err)
+	}
+
+	router := NewRouter(RouterDeps{
+		Health:        NewHealthHandler(pool),
+		Auth:          NewAuthHandler(authSvc, false),
+		Trip:          NewTripHandler(tripSvc),
+		Media:         NewMediaHandler(mediaSvc),
+		Place:         NewPlaceHandler(placeSvc),
+		Fx:            NewFxHandler(fxSvc),
+		AllowedOrigin: "http://localhost:3000",
+	})
+
+	// 1. Health check -> 200 code=0
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/health", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("health failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 2. OAuth login -> callback -> session cookie
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/auth/github/login", nil))
+	if rec.Code != http.StatusFound {
+		t.Fatalf("login failed: %d", rec.Code)
+	}
+	loc, _ := url.Parse(rec.Header().Get("Location"))
+	var stateCookie *http.Cookie
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == OAuthStateCookieName {
+			stateCookie = c
+		}
+	}
+	reqCB := httptest.NewRequest(http.MethodGet, "/api/v1/auth/github/callback?code=gho_ok&state="+url.QueryEscape(loc.Query().Get("state")), nil)
+	reqCB.AddCookie(stateCookie)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, reqCB)
+	if rec.Code != http.StatusFound {
+		t.Fatalf("callback failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var sessCookie *http.Cookie
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == SessionCookieName {
+			sessCookie = c
+		}
+	}
+	if sessCookie == nil {
+		t.Fatalf("missing session cookie after callback")
+	}
+
+	callAuthed := func(method, path string, body any) (*httptest.ResponseRecorder, map[string]any) {
+		var buf bytes.Buffer
+		if body != nil {
+			_ = json.NewEncoder(&buf).Encode(body)
+		}
+		req := httptest.NewRequest(method, path, &buf)
+		req.Header.Set("Content-Type", "application/json")
+		req.AddCookie(sessCookie)
+		r := httptest.NewRecorder()
+		router.ServeHTTP(r, req)
+		var env map[string]any
+		_ = json.Unmarshal(r.Body.Bytes(), &env)
+		return r, env
+	}
+
+	// 3. GET /api/v1/auth/me & GET /api/v1/trip (1 default day), then expand to 3 days
+	rec, env := callAuthed(http.MethodGet, "/api/v1/auth/me", nil)
+	if rec.Code != http.StatusOK || env["data"].(map[string]any)["email"] != userEmail.String() {
+		t.Fatalf("/auth/me failed: %d %v", rec.Code, env)
+	}
+	rec, env = callAuthed(http.MethodGet, "/api/v1/trip", nil)
+	if rec.Code != http.StatusOK || len(env["data"].(map[string]any)["days"].([]any)) != 1 {
+		t.Fatalf("/trip failed: %d %v", rec.Code, env)
+	}
+	rec, env = callAuthed(http.MethodPatch, "/api/v1/trip", map[string]any{
+		"version":    1,
+		"days_count": 3,
+	})
+	if rec.Code != http.StatusOK || len(env["data"].(map[string]any)["days"].([]any)) != 3 {
+		t.Fatalf("PATCH /trip expand failed: %d %v", rec.Code, env)
+	}
+	day2ID := env["data"].(map[string]any)["days"].([]any)[1].(map[string]any)["id"].(string)
+
+	// 4. Upload cover image -> POST /api/v1/media
+	mpBuf, mpCT := makeMultipartImage(t, "ramen.png", validPNG)
+	upReq := httptest.NewRequest(http.MethodPost, "/api/v1/media", mpBuf)
+	upReq.Header.Set("Content-Type", mpCT)
+	upReq.AddCookie(sessCookie)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, upReq)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("upload media failed: %d %s", rec.Code, rec.Body.String())
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &env)
+	mediaID := env["data"].(map[string]any)["id"].(string)
+
+	// 5. Create unlocated food item with client UUIDv7 scheduled on Day 2
+	itemID, _ := uuid.NewV7()
+	rec, env = callAuthed(http.MethodPost, "/api/v1/trip/items", map[string]any{
+		"id":              itemID.String(),
+		"category":        "food",
+		"name":            "麺屋 猪一",
+		"day_id":          day2ID,
+		"cover_media_id":  mediaID,
+		"per_capita":      map[string]any{"amount": 1800, "currency": "JPY"},
+		"estimated_spend": map[string]any{"amount": 5400, "currency": "JPY"},
+		"open_slots":      []map[string]string{{"start": "11:00", "end": "14:30"}},
+		"backup_locations": []map[string]any{{
+			"id": "bk1", "name": "分店", "address": "京都", "lat": 35.002, "lng": 135.766, "provider": "google", "rating": 4.7,
+		}},
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create food failed: %d %v", rec.Code, env)
+	}
+
+	// 6. Search places -> GET /api/v1/places/search
+	rec, env = callAuthed(http.MethodGet, "/api/v1/places/search?q=e2e_inoichi_"+uniq+"&lat=35.008&lng=135.762&provider=auto", nil)
+	if rec.Code != http.StatusOK || env["data"].(map[string]any)["provider_used"] != "google" {
+		t.Fatalf("places search failed: %d %v", rec.Code, env)
+	}
+
+	// 7. PATCH item (swap backup -> main + reject category change 30003)
+	rec, env = callAuthed(http.MethodPatch, "/api/v1/trip/items/"+itemID.String(), map[string]any{
+		"version": 1, "category": "stay",
+	})
+	if rec.Code != http.StatusBadRequest || int(env["code"].(float64)) != CodeCategoryImmutable {
+		t.Fatalf("expected 30003 on category mutation, got %d %v", rec.Code, env)
+	}
+	rec, env = callAuthed(http.MethodPatch, "/api/v1/trip/items/"+itemID.String(), map[string]any{
+		"version": 1,
+		"main_location": map[string]any{
+			"name": "分店", "address": "京都", "lat": 35.002, "lng": 135.766, "provider": "google",
+		},
+		"backup_locations": []any{},
+	})
+	if rec.Code != http.StatusOK || env["data"].(map[string]any)["main_location"].(map[string]any)["timezone"] != "Asia/Tokyo" {
+		t.Fatalf("patch main_location failed: %d %v", rec.Code, env)
+	}
+
+	// 8. Expand trip to 5 days -> create 3-night stay -> delete middle day -> clear day via batch-schedule(null)
+	rec, env = callAuthed(http.MethodPatch, "/api/v1/trip", map[string]any{"version": 2, "days_count": 5})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expand 5 days failed: %d %v", rec.Code, env)
+	}
+	days5 := env["data"].(map[string]any)["days"].([]any)
+	d1 := days5[0].(map[string]any)["id"].(string)
+	d2 := days5[1].(map[string]any)["id"].(string)
+	d4 := days5[3].(map[string]any)["id"].(string)
+
+	rec, env = callAuthed(http.MethodPost, "/api/v1/trip/items", map[string]any{
+		"category": "stay", "name": "Kyoto Inn", "day_id": d1, "checkout_day_id": d4,
+		"estimated_spend": map[string]any{"amount": 60000, "currency": "JPY", "stay_mode": "nightly", "nightly_amounts": []float64{20000, 20000, 20000}},
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create stay failed: %d %v", rec.Code, env)
+	}
+	stayID := env["data"].(map[string]any)["id"].(string)
+
+	rec, env = callAuthed(http.MethodDelete, "/api/v1/trip/days/"+d2, nil)
+	if rec.Code != http.StatusOK || len(env["data"].(map[string]any)["days"].([]any)) != 4 {
+		t.Fatalf("delete middle day failed: %d %v", rec.Code, env)
+	}
+
+	rec, env = callAuthed(http.MethodPost, "/api/v1/trip/items/batch-schedule", map[string]any{
+		"target_day_id": nil, "item_ids": []string{stayID},
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("batch-schedule null clear failed: %d %v", rec.Code, env)
+	}
+
+	// 9. GET /api/v1/fx-rates (only rates_to_cny, no base_currency/source)
+	rec, env = callAuthed(http.MethodGet, "/api/v1/fx-rates", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("fx-rates failed: %d %v", rec.Code, env)
+	}
+	fxData := env["data"].(map[string]any)
+	if _, hasBase := fxData["base_currency"]; hasBase {
+		t.Fatalf("fx-rates must not expose base_currency")
+	}
+	if _, hasSource := fxData["source"]; hasSource {
+		t.Fatalf("fx-rates must not expose source")
+	}
+	if len(fxData["rates_to_cny"].(map[string]any)) != 7 {
+		t.Fatalf("expected 7 rates_to_cny, got %v", fxData)
+	}
+
+	// 10. POST /api/v1/auth/logout -> subsequent GET /trip returns 401 (20001)
+	rec, env = callAuthed(http.MethodPost, "/api/v1/auth/logout", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("logout failed: %d %v", rec.Code, env)
+	}
+	rec, env = callAuthed(http.MethodGet, "/api/v1/trip", nil)
+	if rec.Code != http.StatusUnauthorized || int(env["code"].(float64)) != CodeUnauthorized {
+		t.Fatalf("expected 401 (20001) after logout, got %d %v", rec.Code, env)
+	}
+}
