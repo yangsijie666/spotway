@@ -1,0 +1,9 @@
+DROP TABLE IF EXISTS place_cache;
+DROP TABLE IF EXISTS fx_rates;
+DROP TABLE IF EXISTS media_assets;
+DROP TABLE IF EXISTS trip_items;
+DROP TABLE IF EXISTS trip_days;
+DROP TABLE IF EXISTS trips;
+DROP TABLE IF EXISTS user_sessions;
+DROP TABLE IF EXISTS user_identities;
+DROP TABLE IF EXISTS users;

@@ -1,0 +1,32 @@
+package trip
+
+import "errors"
+
+var (
+	ErrTripNotFound         = errors.New("trip not found")
+	ErrDayNotFound          = errors.New("trip day not found")
+	ErrItemNotFound         = errors.New("trip item not found")
+	ErrVersionConflict      = errors.New("version conflict")
+	ErrCategoryImmutable    = errors.New("item category cannot be changed after creation")
+	ErrItemIDConflict       = errors.New("item id already exists in another trip")
+	ErrInvalidTitle         = errors.New("title must be 1 to 120 characters")
+	ErrInvalidCurrency      = errors.New("unsupported currency code")
+	ErrInvalidBudgetAmount  = errors.New("budget amount must be greater than 0")
+	ErrInvalidStartDate     = errors.New("start date must be YYYY-MM-DD")
+	ErrInvalidDaysCount     = errors.New("days count must be between 1 and 30")
+	ErrMinDaysRequired      = errors.New("trip must keep at least 1 day")
+	ErrInvalidCategory      = errors.New("unsupported item category")
+	ErrInvalidItemName      = errors.New("item name must be 1 to 120 characters")
+	ErrInvalidLocation      = errors.New("invalid location coordinates or provider")
+	ErrInvalidTimeFormat    = errors.New("time must be HH:MM")
+	ErrInvalidOpenSlots     = errors.New("open slots must have at most 6 valid HH:MM intervals")
+	ErrInvalidClosedDays    = errors.New("closed days must contain unique values in 0..6")
+	ErrInvalidDuration      = errors.New("suggested duration must be positive")
+	ErrInvalidRating        = errors.New("rating must be between 0.5 and 5.0")
+	ErrInvalidSpend         = errors.New("estimated spend is invalid")
+	ErrInvalidPerCapita     = errors.New("per capita cost is invalid")
+	ErrInvalidBackupLocs    = errors.New("backup locations exceed limit or contain invalid entries")
+	ErrCategoryFieldInvalid = errors.New("field is not allowed for this item category")
+	ErrInvalidStayRange     = errors.New("invalid stay check-in/check-out day range")
+	ErrInvalidThemeTitle    = errors.New("day theme title must be at most 80 characters")
+)

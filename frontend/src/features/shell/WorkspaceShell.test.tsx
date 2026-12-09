@@ -1,0 +1,725 @@
+import React from "react";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  API_ERROR_CODES,
+  ApiError,
+  spotwayApi,
+  type TripAggregateDTO,
+  type TripItemDTO,
+} from "@/lib/api";
+import { WorkspaceShell } from "./WorkspaceShell";
+
+const ITEM_UUID = "01944200-0000-7000-8000-000000000001";
+const STAY_UUID = "01944200-0000-7000-8000-000000000002";
+
+function makeSampleAggregate(): TripAggregateDTO {
+  const ramenItem: TripItemDTO = {
+    id: ITEM_UUID,
+    category: "food",
+    name: "京都拉面小路",
+    day_id: "day_1",
+    checkout_day_id: null,
+    main_location: {
+      name: "京都站",
+      address: "下京区",
+      lat: 34.9858,
+      lng: 135.7588,
+      provider: "google",
+      timezone: "Asia/Tokyo",
+    },
+    destination_location: null,
+    open_slots: [{ start: "11:00", end: "22:00" }],
+    closed_days: [],
+    policy_check_in_time: "",
+    policy_check_out_time: "",
+    planned_start_time: "12:00",
+    planned_end_time: "13:00",
+    suggested_duration_min: 60,
+    rating: 4.5,
+    per_capita: { amount: 1800, currency: "JPY" },
+    estimated_spend: { amount: 3600, currency: "JPY" },
+    backup_locations: [],
+    cover_media_id: null,
+    content_blocks: [{ id: "b1", type: "paragraph", text: "招牌味噌拉面" }],
+    version: 2,
+    created_at: "2026-01-01T00:00:00Z",
+    updated_at: "2026-01-01T00:00:00Z",
+  };
+
+  const stayItem: TripItemDTO = {
+    id: STAY_UUID,
+    category: "stay",
+    name: "京都四季酒店",
+    day_id: "day_1",
+    checkout_day_id: "day_3",
+    main_location: {
+      name: "东山区",
+      address: "京都东山区",
+      lat: 34.991,
+      lng: 135.774,
+      provider: "google",
+      timezone: "Asia/Tokyo",
+    },
+    destination_location: null,
+    open_slots: [],
+    closed_days: [],
+    policy_check_in_time: "15:00",
+    policy_check_out_time: "11:00",
+    planned_start_time: "",
+    planned_end_time: "",
+    suggested_duration_min: null,
+    rating: null,
+    per_capita: null,
+    estimated_spend: {
+      amount: 60000,
+      currency: "JPY",
+      stay_mode: "nightly",
+      nightly_amounts: [30000, 30000],
+    },
+    backup_locations: [],
+    cover_media_id: null,
+    content_blocks: [],
+    version: 3,
+    created_at: "2026-01-01T00:00:00Z",
+    updated_at: "2026-01-01T00:00:00Z",
+  };
+
+  return {
+    trip: {
+      id: "trip_1",
+      title: "京都秋日行",
+      budget_currency: "JPY",
+      budget_amount: 100000,
+      start_date: "2026-10-01",
+      version: 1,
+    },
+    days: [
+      { id: "day_1", day_number: 1, theme_title: "东山漫步" },
+      { id: "day_2", day_number: 2, theme_title: "岚山秋叶" },
+      { id: "day_3", day_number: 3, theme_title: "返程采买" },
+    ],
+    items: [ramenItem, stayItem],
+    media_urls: {},
+  };
+}
+
+describe("WorkspaceShell (T10)", () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("shows GitHub OAuth login gate when GET /auth/me returns 20001", async () => {
+    vi.spyOn(spotwayApi, "getMe").mockRejectedValueOnce(
+      new ApiError(API_ERROR_CODES.UNAUTHORIZED, "unauthorized", 401),
+    );
+    const getTripSpy = vi.spyOn(spotwayApi, "getTrip");
+
+    render(<WorkspaceShell />);
+
+    expect(await screen.findByRole("heading", { name: "登录 SpotWay" })).toBeInTheDocument();
+    const loginLink = screen.getByRole("link", { name: /使用 GitHub 登录/i });
+    expect(loginLink).toHaveAttribute(
+      "href",
+      expect.stringContaining("/api/v1/auth/github/login"),
+    );
+    expect(getTripSpy).not.toHaveBeenCalled();
+  });
+
+  it("renders initial monogram avatar when avatar_url is empty and logs out cleanly", async () => {
+    vi.spyOn(spotwayApi, "getMe").mockResolvedValueOnce({
+      id: "u1",
+      display_name: "林屿",
+      email: "linyu@example.com",
+      avatar_url: "",
+    });
+    vi.spyOn(spotwayApi, "getTrip").mockResolvedValueOnce(makeSampleAggregate());
+    vi.spyOn(spotwayApi, "getFxRates").mockResolvedValueOnce({
+      rates_to_cny: {
+        CNY: 1,
+        JPY: 0.048,
+        USD: 7.25,
+        EUR: 7.85,
+        HKD: 0.93,
+        THB: 0.21,
+        KRW: 0.0053,
+      },
+    });
+    const logoutSpy = vi
+      .spyOn(spotwayApi, "logout")
+      .mockResolvedValueOnce({ logged_out: true });
+
+    render(<WorkspaceShell initialView="guide" />);
+
+    const avatarTrigger = await screen.findByRole("button", { name: "账号：林屿" });
+    expect(avatarTrigger.querySelector("svg text")?.textContent).toBe("林");
+
+    fireEvent.click(avatarTrigger);
+    const signOutMenuItem = await screen.findByText("退出登录");
+    fireEvent.click(signOutMenuItem);
+
+    expect(await screen.findByText("退出登录？")).toBeInTheDocument();
+    const confirmButtons = screen.getAllByRole("button", { name: "退出登录" });
+    fireEvent.click(confirmButtons[confirmButtons.length - 1]);
+
+    await waitFor(() => {
+      expect(logoutSpy).toHaveBeenCalledTimes(1);
+      expect(screen.getByRole("heading", { name: "登录 SpotWay" })).toBeInTheDocument();
+    });
+  });
+
+  it("rejects budget <= 0 in TripEditModal and applies affected_items on valid save", async () => {
+    vi.spyOn(spotwayApi, "getMe").mockResolvedValueOnce({
+      id: "u1",
+      display_name: "林屿",
+      email: "linyu@example.com",
+      avatar_url: "",
+    });
+    vi.spyOn(spotwayApi, "getTrip").mockResolvedValueOnce(makeSampleAggregate());
+    vi.spyOn(spotwayApi, "getFxRates").mockResolvedValueOnce({
+      rates_to_cny: {
+        CNY: 1,
+        JPY: 0.048,
+        USD: 7.25,
+        EUR: 7.85,
+        HKD: 0.93,
+        THB: 0.21,
+        KRW: 0.0053,
+      },
+    });
+    const updateTripSpy = vi.spyOn(spotwayApi, "updateTrip").mockResolvedValueOnce({
+      trip: {
+        id: "trip_1",
+        title: "京都精选两日",
+        budget_currency: "JPY",
+        budget_amount: 80000,
+        start_date: "2026-10-01",
+        version: 2,
+      },
+      days: [
+        { id: "day_1", day_number: 1, theme_title: "东山漫步" },
+        { id: "day_2", day_number: 2, theme_title: "岚山秋叶" },
+      ],
+      affected_items: [
+        {
+          id: STAY_UUID,
+          day_id: "day_1",
+          checkout_day_id: "day_2",
+          estimated_spend: {
+            amount: 30000,
+            currency: "JPY",
+            stay_mode: "nightly",
+            nightly_amounts: [30000],
+          },
+          version: 4,
+        },
+      ],
+    });
+
+    render(<WorkspaceShell initialView="guide" />);
+
+    const tripBtn = await screen.findByRole("button", {
+      name: /当前旅行：京都秋日行/,
+    });
+    fireEvent.click(tripBtn);
+
+    const budgetInput = await screen.findByPlaceholderText(/不设预算/);
+    fireEvent.change(budgetInput, { target: { value: "0" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+
+    expect(
+      await screen.findByText("请输入大于 0 的预算金额，或留空不设预算"),
+    ).toBeInTheDocument();
+    expect(updateTripSpy).not.toHaveBeenCalled();
+
+    // Now set valid title, budget, and shrink from 3 days to 2 days
+    const titleInput = screen.getByLabelText(/旅行名称/);
+    fireEvent.change(titleInput, { target: { value: "京都精选两日" } });
+    fireEvent.change(budgetInput, { target: { value: "80000" } });
+    fireEvent.click(screen.getByRole("button", { name: "减少一天" }));
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+
+    await waitFor(() => {
+      expect(updateTripSpy).toHaveBeenCalledWith({
+        version: 1,
+        title: "京都精选两日",
+        budget_currency: "JPY",
+        budget_amount: 80000,
+        start_date: "2026-10-01",
+        days_count: 2,
+      });
+      expect(screen.getByText("京都精选两日")).toBeInTheDocument();
+      // Stay badge updated via affected_items from Day 1–Day 3 to Day 1–Day 2 and recomputed spend
+      expect(screen.getByText("Day 1–Day 2")).toBeInTheDocument();
+      expect(screen.getAllByText(/33,600/).length).toBeGreaterThan(0);
+    });
+  });
+
+  it("deletes an item and restores it with original UUIDv7 via UndoToastBar", async () => {
+    const agg = makeSampleAggregate();
+    vi.spyOn(spotwayApi, "getMe").mockResolvedValueOnce({
+      id: "u1",
+      display_name: "林屿",
+      email: "linyu@example.com",
+      avatar_url: "",
+    });
+    vi.spyOn(spotwayApi, "getTrip").mockResolvedValueOnce(agg);
+    vi.spyOn(spotwayApi, "getFxRates").mockResolvedValueOnce({
+      rates_to_cny: {
+        CNY: 1,
+        JPY: 0.048,
+        USD: 7.25,
+        EUR: 7.85,
+        HKD: 0.93,
+        THB: 0.21,
+        KRW: 0.0053,
+      },
+    });
+    const deleteSpy = vi
+      .spyOn(spotwayApi, "deleteItem")
+      .mockResolvedValueOnce({ deleted_item_id: ITEM_UUID });
+    const createSpy = vi
+      .spyOn(spotwayApi, "createItem")
+      .mockResolvedValueOnce({ ...agg.items[0], version: 1 });
+
+    render(<WorkspaceShell initialView="guide" />);
+
+    const deleteBtn = await screen.findByRole("button", { name: "删除 京都拉面小路" });
+    fireEvent.click(deleteBtn);
+
+    fireEvent.click(await screen.findByRole("button", { name: "确认删除" }));
+
+    await waitFor(() => {
+      expect(deleteSpy).toHaveBeenCalledWith(ITEM_UUID);
+      expect(screen.queryByText("京都拉面小路")).not.toBeInTheDocument();
+    });
+
+    const undoBtn = await screen.findByRole("button", { name: "撤销" });
+    fireEvent.click(undoBtn);
+
+    await waitFor(() => {
+      expect(createSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          id: ITEM_UUID,
+          category: "food",
+          name: "京都拉面小路",
+        }),
+      );
+      expect(screen.getByText("京都拉面小路")).toBeInTheDocument();
+    });
+  });
+
+  it("F8: clear-day undo passes updated post-batchSchedule version and restores multi-night stay, single-day stay (null), and cross-day transport", async () => {
+    const SINGLE_STAY_UUID = "01944200-0000-7000-8000-000000000003";
+    const TRANSPORT_UUID = "01944200-0000-7000-8000-000000000004";
+    const base = makeSampleAggregate();
+    const singleStay: TripItemDTO = {
+      ...base.items[1],
+      id: SINGLE_STAY_UUID,
+      name: "京都单日民宿",
+      day_id: "day_1",
+      checkout_day_id: null,
+      estimated_spend: { amount: 15000, currency: "JPY", stay_mode: "total" },
+      version: 2,
+    };
+    const crossTransport: TripItemDTO = {
+      id: TRANSPORT_UUID,
+      category: "transport",
+      name: "上海直飞京都夜航",
+      day_id: "day_1",
+      checkout_day_id: "day_3",
+      main_location: {
+        name: "上海浦东机场",
+        address: "上海",
+        lat: 31.1443,
+        lng: 121.8083,
+        provider: "amap",
+        timezone: "Asia/Shanghai",
+      },
+      destination_location: {
+        name: "关西国际机场",
+        address: "大阪",
+        lat: 34.4347,
+        lng: 135.244,
+        provider: "google",
+        timezone: "Asia/Tokyo",
+      },
+      open_slots: [],
+      closed_days: [],
+      policy_check_in_time: "",
+      policy_check_out_time: "",
+      planned_start_time: "09:00",
+      planned_end_time: "13:00",
+      suggested_duration_min: 3060,
+      rating: null,
+      per_capita: null,
+      estimated_spend: { amount: 2800, currency: "CNY" },
+      backup_locations: [],
+      cover_media_id: null,
+      content_blocks: [],
+      version: 5,
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:00:00Z",
+    };
+    const agg: TripAggregateDTO = {
+      ...base,
+      items: [base.items[1], singleStay, crossTransport],
+    };
+
+    vi.spyOn(spotwayApi, "getMe").mockResolvedValueOnce({
+      id: "u1",
+      display_name: "林屿",
+      email: "linyu@example.com",
+      avatar_url: "",
+    });
+    vi.spyOn(spotwayApi, "getTrip").mockResolvedValueOnce(agg);
+    vi.spyOn(spotwayApi, "getFxRates").mockResolvedValueOnce({
+      rates_to_cny: { CNY: 1, JPY: 0.048, USD: 7.25, EUR: 7.85, HKD: 0.93, THB: 0.21, KRW: 0.0053 },
+    });
+
+    const batchSpy = vi
+      .spyOn(spotwayApi, "batchSchedule")
+      // 1st call: clear day_1
+      .mockResolvedValueOnce({
+        affected_items: [
+          {
+            id: STAY_UUID,
+            day_id: null,
+            checkout_day_id: null,
+            estimated_spend: base.items[1].estimated_spend,
+            version: 4,
+          },
+          {
+            id: SINGLE_STAY_UUID,
+            day_id: null,
+            checkout_day_id: null,
+            estimated_spend: singleStay.estimated_spend,
+            version: 3,
+          },
+          {
+            id: TRANSPORT_UUID,
+            day_id: null,
+            checkout_day_id: null,
+            estimated_spend: crossTransport.estimated_spend,
+            version: 6,
+          },
+        ],
+      })
+      // 2nd call (undo): backend re-assigns day_1 -> truncates stay to 1 night, auto-expands singleStay to day_2, leaves transport checkout null
+      .mockResolvedValueOnce({
+        affected_items: [
+          {
+            id: STAY_UUID,
+            day_id: "day_1",
+            checkout_day_id: "day_2",
+            estimated_spend: {
+              amount: 30000,
+              currency: "JPY",
+              stay_mode: "nightly",
+              nightly_amounts: [30000],
+            },
+            version: 5,
+          },
+          {
+            id: SINGLE_STAY_UUID,
+            day_id: "day_1",
+            checkout_day_id: "day_2",
+            estimated_spend: singleStay.estimated_spend,
+            version: 4,
+          },
+          {
+            id: TRANSPORT_UUID,
+            day_id: "day_1",
+            checkout_day_id: null,
+            estimated_spend: crossTransport.estimated_spend,
+            version: 7,
+          },
+        ],
+      });
+
+    const patchSpy = vi
+      .spyOn(spotwayApi, "patchItem")
+      .mockImplementation(async (itemId, payload) => {
+        const src = agg.items.find((i) => i.id === itemId)!;
+        return {
+          ...src,
+          checkout_day_id:
+            payload.checkout_day_id !== undefined
+              ? payload.checkout_day_id
+              : src.checkout_day_id,
+          estimated_spend:
+            payload.estimated_spend !== undefined
+              ? payload.estimated_spend
+              : src.estimated_spend,
+          suggested_duration_min:
+            payload.suggested_duration_min !== undefined
+              ? payload.suggested_duration_min
+              : src.suggested_duration_min,
+          version: payload.version + 1,
+        };
+      });
+
+    render(<WorkspaceShell initialView="schedule" />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Day 1 更多操作" }));
+    fireEvent.click(await screen.findByText("清空当天行程"));
+    fireEvent.click(await screen.findByRole("button", { name: "确认清空" }));
+
+    await waitFor(() => {
+      expect(batchSpy).toHaveBeenCalledWith(null, [
+        STAY_UUID,
+        SINGLE_STAY_UUID,
+        TRANSPORT_UUID,
+      ]);
+    });
+
+    fireEvent.click(await screen.findByRole("button", { name: "撤销" }));
+
+    await waitFor(() => {
+      expect(patchSpy).toHaveBeenCalledTimes(3);
+    });
+
+    expect(patchSpy).toHaveBeenCalledWith(STAY_UUID, {
+      version: 5,
+      checkout_day_id: "day_3",
+      estimated_spend: {
+        amount: 60000,
+        currency: "JPY",
+        stay_mode: "nightly",
+        nightly_amounts: [30000, 30000],
+      },
+    });
+    expect(patchSpy).toHaveBeenCalledWith(SINGLE_STAY_UUID, {
+      version: 4,
+      checkout_day_id: null,
+      estimated_spend: {
+        amount: 15000,
+        currency: "JPY",
+        stay_mode: "total",
+      },
+    });
+    expect(patchSpy).toHaveBeenCalledWith(TRANSPORT_UUID, {
+      version: 7,
+      checkout_day_id: "day_3",
+      suggested_duration_min: 3060,
+    });
+  });
+
+  it("F9: shrinking trip days syncs affected item versions so subsequent edit sends the latest version", async () => {
+    vi.spyOn(spotwayApi, "getMe").mockResolvedValueOnce({
+      id: "u1",
+      display_name: "林屿",
+      email: "linyu@example.com",
+      avatar_url: "",
+    });
+    vi.spyOn(spotwayApi, "getTrip").mockResolvedValueOnce(makeSampleAggregate());
+    vi.spyOn(spotwayApi, "getFxRates").mockResolvedValueOnce({
+      rates_to_cny: { CNY: 1, JPY: 0.048, USD: 7.25, EUR: 7.85, HKD: 0.93, THB: 0.21, KRW: 0.0053 },
+    });
+    vi.spyOn(spotwayApi, "updateTrip").mockResolvedValueOnce({
+      trip: {
+        id: "trip_1",
+        title: "京都秋日行",
+        budget_currency: "JPY",
+        budget_amount: 100000,
+        start_date: "2026-10-01",
+        version: 2,
+      },
+      days: [
+        { id: "day_1", day_number: 1, theme_title: "东山漫步" },
+        { id: "day_2", day_number: 2, theme_title: "岚山秋叶" },
+      ],
+      affected_items: [
+        {
+          id: STAY_UUID,
+          day_id: "day_1",
+          checkout_day_id: "day_2",
+          estimated_spend: {
+            amount: 30000,
+            currency: "JPY",
+            stay_mode: "nightly",
+            nightly_amounts: [30000],
+          },
+          version: 4,
+        },
+      ],
+    });
+    const patchSpy = vi
+      .spyOn(spotwayApi, "patchItem")
+      .mockImplementationOnce(async (_id, payload) => ({
+        ...makeSampleAggregate().items[1],
+        name: payload.name ?? "京都四季酒店",
+        checkout_day_id: "day_2",
+        version: payload.version + 1,
+      }));
+
+    render(<WorkspaceShell initialView="guide" />);
+
+    // Shrink trip from 3 days -> 2 days (STAY_UUID bumps v3 -> v4)
+    fireEvent.click(
+      await screen.findByRole("button", { name: /当前旅行：京都秋日行/ }),
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "减少一天" }));
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() => {
+      expect(screen.getByText("Day 1–Day 2")).toBeInTheDocument();
+    });
+
+    // Immediately open STAY_UUID and edit its name -> must send version 4 (not stale 3)
+    fireEvent.click(await screen.findByRole("button", { name: "编辑 京都四季酒店" }));
+    const titleInput = await screen.findByPlaceholderText("无标题");
+    fireEvent.change(titleInput, { target: { value: "京都四季酒店 改名" } });
+    fireEvent.keyDown(window, { key: "s", metaKey: true });
+
+    await waitFor(() => {
+      expect(patchSpy).toHaveBeenCalledWith(
+        STAY_UUID,
+        expect.objectContaining({
+          version: 4,
+          name: "京都四季酒店 改名",
+        }),
+      );
+    });
+  });
+
+  it("F10: batch schedule undo restores transport checkout_day_id & duration, and single-item move shifts/clamps transport span with recomputed duration", async () => {
+    const TRANSPORT_UUID = "01944200-0000-7000-8000-000000000005";
+    const base = makeSampleAggregate();
+    const transportItem: TripItemDTO = {
+      id: TRANSPORT_UUID,
+      category: "transport",
+      name: "新干线跨日列车",
+      day_id: "day_2",
+      checkout_day_id: "day_3",
+      main_location: {
+        name: "东京站",
+        address: "东京",
+        lat: 35.6812,
+        lng: 139.7671,
+        provider: "google",
+        timezone: "Asia/Tokyo",
+      },
+      destination_location: {
+        name: "京都站",
+        address: "京都",
+        lat: 34.9858,
+        lng: 135.7588,
+        provider: "google",
+        timezone: "Asia/Tokyo",
+      },
+      open_slots: [],
+      closed_days: [],
+      policy_check_in_time: "",
+      policy_check_out_time: "",
+      planned_start_time: "09:00",
+      planned_end_time: "13:00",
+      suggested_duration_min: 1680,
+      rating: null,
+      per_capita: null,
+      estimated_spend: null,
+      backup_locations: [],
+      cover_media_id: null,
+      content_blocks: [],
+      version: 2,
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:00:00Z",
+    };
+    const agg: TripAggregateDTO = {
+      ...base,
+      items: [base.items[0], transportItem],
+    };
+
+    vi.spyOn(spotwayApi, "getMe").mockResolvedValueOnce({
+      id: "u1",
+      display_name: "林屿",
+      email: "linyu@example.com",
+      avatar_url: "",
+    });
+    vi.spyOn(spotwayApi, "getTrip").mockResolvedValueOnce(agg);
+    vi.spyOn(spotwayApi, "getFxRates").mockResolvedValueOnce({
+      rates_to_cny: { CNY: 1, JPY: 0.048, USD: 7.25, EUR: 7.85, HKD: 0.93, THB: 0.21, KRW: 0.0053 },
+    });
+
+    vi.spyOn(spotwayApi, "batchSchedule").mockResolvedValueOnce({
+      affected_items: [
+        {
+          id: TRANSPORT_UUID,
+          day_id: "day_1",
+          checkout_day_id: "day_2",
+          estimated_spend: null,
+          version: 3,
+        },
+      ],
+    });
+
+    const patchSpy = vi
+      .spyOn(spotwayApi, "patchItem")
+      .mockImplementation(async (_id, payload) => ({
+        ...transportItem,
+        day_id: payload.day_id !== undefined ? payload.day_id : transportItem.day_id,
+        checkout_day_id:
+          payload.checkout_day_id !== undefined
+            ? payload.checkout_day_id
+            : transportItem.checkout_day_id,
+        suggested_duration_min:
+          payload.suggested_duration_min !== undefined
+            ? payload.suggested_duration_min
+            : transportItem.suggested_duration_min,
+        version: payload.version + 1,
+      }));
+
+    render(<WorkspaceShell initialView="schedule" />);
+
+    // Part 1: Batch-move transport (D2->D3) to Day 1 via AddStopsModal, then undo
+    fireEvent.click(await screen.findByRole("button", { name: /添加行程/ }));
+    fireEvent.click(await screen.findByRole("checkbox", { name: "选择 新干线跨日列车" }));
+    fireEvent.click(screen.getByRole("button", { name: /加入 Day 1（1）/ }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "撤销" })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "撤销" }));
+
+    await waitFor(() => {
+      expect(patchSpy).toHaveBeenCalledWith(TRANSPORT_UUID, {
+        version: 3,
+        day_id: "day_2",
+        checkout_day_id: "day_3",
+        suggested_duration_min: 1680,
+      });
+    });
+
+    // Part 2: Single-item "移至 Day 1" shifts D2->D3 to D1->D2 (preserving 1-day span & 1680m)
+    fireEvent.click(await screen.findByRole("button", { name: /添加行程/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "移至 Day 1" }));
+
+    await waitFor(() => {
+      expect(patchSpy).toHaveBeenCalledWith(TRANSPORT_UUID, {
+        version: 4,
+        day_id: "day_1",
+        checkout_day_id: "day_2",
+      });
+    });
+
+    // Close modal, switch to Day 3, single-item "移至 Day 3" clamps D1->D2 to D3 single-day (checkout null) and recomputes duration to 240m (09:00->13:00)
+    fireEvent.click(screen.getByRole("button", { name: "关闭" }));
+    fireEvent.click(await screen.findByRole("tab", { name: /Day 3/ }));
+    const day3AddBtns = await screen.findAllByRole("button", { name: /添加行程/ });
+    fireEvent.click(day3AddBtns[0]);
+    const moveDay3Btns = await screen.findAllByRole("button", { name: "移至 Day 3" });
+    const transportMoveBtn = moveDay3Btns.find((btn) =>
+      btn.closest(".sw-add-stops-row")?.textContent?.includes("新干线跨日列车"),
+    );
+    expect(transportMoveBtn).toBeDefined();
+    fireEvent.click(transportMoveBtn!);
+
+    await waitFor(() => {
+      expect(patchSpy).toHaveBeenCalledWith(TRANSPORT_UUID, {
+        version: 5,
+        day_id: "day_3",
+        checkout_day_id: null,
+        suggested_duration_min: 240,
+      });
+    });
+  });
+});

@@ -55,7 +55,7 @@ export function BrandLogo({
         alt="SpotWay 标点旅行"
         width={width}
         height={height}
-        className="block dark:hidden"
+        className="block h-full w-auto dark:hidden"
         priority
       />
       <Image
@@ -63,7 +63,7 @@ export function BrandLogo({
         alt="SpotWay 标点旅行"
         width={width}
         height={height}
-        className="hidden dark:block"
+        className="hidden h-full w-auto dark:block"
         priority
       />
     </span>

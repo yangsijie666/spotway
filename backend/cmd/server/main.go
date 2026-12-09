@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
 	"log/slog"
 	"net/http"
 	"os"
@@ -10,37 +11,148 @@ import (
 	"syscall"
 	"time"
 
-	appguide "github.com/yangsijie666/spotway/backend/internal/application/guide"
+	appauth "github.com/yangsijie666/spotway/backend/internal/application/auth"
+	appfx "github.com/yangsijie666/spotway/backend/internal/application/fx"
+	appmedia "github.com/yangsijie666/spotway/backend/internal/application/media"
+	appplace "github.com/yangsijie666/spotway/backend/internal/application/place"
+	apptrip "github.com/yangsijie666/spotway/backend/internal/application/trip"
 	"github.com/yangsijie666/spotway/backend/internal/infrastructure/config"
+	infrafx "github.com/yangsijie666/spotway/backend/internal/infrastructure/fx"
+	"github.com/yangsijie666/spotway/backend/internal/infrastructure/oauth"
 	"github.com/yangsijie666/spotway/backend/internal/infrastructure/persistence/postgres"
+	infraplace "github.com/yangsijie666/spotway/backend/internal/infrastructure/place"
+	"github.com/yangsijie666/spotway/backend/internal/infrastructure/storage"
 	httpiface "github.com/yangsijie666/spotway/backend/internal/interfaces/http"
 )
 
 func main() {
+	mode := flag.String("mode", "server", "run mode: server or cleanup")
+	flag.Parse()
+
 	cfg := config.Load()
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	pool, err := postgres.NewPool(ctx, cfg.DatabaseURL)
+	pool, err := postgres.NewPool(ctx, cfg.DatabaseURL, cfg.PGPoolMaxConns)
 	if err != nil {
 		slog.Error("failed to connect to postgres", "error", err)
 		os.Exit(1)
 	}
 	defer pool.Close()
 
-	// Dependency wiring (Composition Root)
-	guideRepo := postgres.NewGuideRepository(pool)
-	guideService := appguide.NewService(guideRepo)
+	objectStore, err := storage.NewS3ObjectStore(storage.S3Config{
+		Endpoint:        cfg.S3Endpoint,
+		PublicEndpoint:  cfg.S3PublicEndpoint,
+		UsePathStyle:    cfg.S3UsePathStyle,
+		Region:          cfg.S3Region,
+		Bucket:          cfg.S3Bucket,
+		AccessKeyID:     cfg.S3AccessKeyID,
+		SecretAccessKey: cfg.S3SecretAccessKey,
+	})
+	if err != nil {
+		slog.Error("failed to initialize S3 object store", "error", err)
+		os.Exit(1)
+	}
 
-	healthHandler := httpiface.NewHealthHandler(pool)
-	guideHandler := httpiface.NewGuideHandler(guideService)
-	router := httpiface.NewRouter(healthHandler, guideHandler, cfg.CORSAllowedOrigin)
+	authRepo := postgres.NewAuthRepository(pool)
+	tripRepo := postgres.NewTripRepository(pool)
+	mediaRepo := postgres.NewMediaRepository(pool)
+	placeCacheRepo := postgres.NewPlaceCacheRepository(pool)
+	fxRepo := postgres.NewFxRepository(pool)
+
+	ghClient := oauth.NewGitHubClientWithBaseURLs(
+		cfg.GitHubClientID,
+		cfg.GitHubClientSecret,
+		cfg.GitHubOAuthBaseURL,
+		cfg.GitHubAPIBaseURL,
+		nil,
+	)
+	authSvc := appauth.NewService(authRepo, ghClient, appauth.Config{
+		AppBaseURL:       cfg.AppBaseURL,
+		FrontendBaseURL:  cfg.FrontendBaseURL,
+		OAuthStateSecret: cfg.OAuthStateSecret,
+	})
+	mediaSvc := appmedia.NewService(mediaRepo, objectStore)
+
+	if *mode == "cleanup" {
+		runCleanupMode(ctx, authSvc, mediaSvc, placeCacheRepo)
+		return
+	}
+
+	if err := cfg.Validate(); err != nil {
+		if cfg.CookieSecure || len(cfg.OAuthStateSecret) < 32 {
+			slog.Error("invalid server configuration", "error", err)
+			os.Exit(1)
+		}
+		slog.Warn("configuration incomplete; continuing for local dev", "reason", err)
+	}
+	if cfg.S3UsePathStyle && cfg.S3Endpoint != "" {
+		initCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		if err := objectStore.EnsureBucket(initCtx); err != nil {
+			slog.Warn("ensure local S3 bucket failed", "error", err)
+		}
+		cancel()
+	}
+
+	tzResolver, err := infraplace.NewTZFResolver()
+	if err != nil {
+		slog.Error("failed to initialize offline timezone resolver", "error", err)
+		os.Exit(1)
+	}
+
+	amapClient := infraplace.NewAmapClient(cfg.AmapAPIKey)
+	googleClient := infraplace.NewGooglePlacesClient(infraplace.GoogleClientConfig{
+		APIKey:         cfg.GooglePlacesAPIKey,
+		PlacesBaseURL:  cfg.GooglePlacesBaseURL,
+		GeocodeBaseURL: cfg.GoogleGeocodeBaseURL,
+	})
+
+	placeSvc := appplace.NewService(amapClient, googleClient, placeCacheRepo, tzResolver)
+	tripSvc := apptrip.NewService(tripRepo, mediaRepo, objectStore, tzResolver)
+	fxSvc := appfx.NewService(fxRepo, infrafx.NewFrankfurterClient())
+
+	// Periodic daily FX sync (single-replica xact lock guarded)
+	go func() {
+		syncCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		if err := fxSvc.SyncDailyRates(syncCtx); err != nil {
+			slog.Warn("initial fx sync skipped/failed (fallback active)", "error", err)
+		}
+		cancel()
+
+		ticker := time.NewTicker(24 * time.Hour)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				tCtx, tCancel := context.WithTimeout(ctx, 20*time.Second)
+				if err := fxSvc.SyncDailyRates(tCtx); err != nil {
+					slog.Warn("daily fx sync failed", "error", err)
+				}
+				tCancel()
+			}
+		}
+	}()
+
+	router := httpiface.NewRouter(httpiface.RouterDeps{
+		Health:        httpiface.NewHealthHandler(pool),
+		Auth:          httpiface.NewAuthHandler(authSvc, cfg.CookieSecure),
+		Trip:          httpiface.NewTripHandler(tripSvc),
+		Media:         httpiface.NewMediaHandler(mediaSvc),
+		Place:         httpiface.NewPlaceHandler(placeSvc),
+		Fx:            httpiface.NewFxHandler(fxSvc),
+		AllowedOrigin: cfg.CORSAllowedOrigin,
+	})
 
 	srv := &http.Server{
 		Addr:              cfg.HTTPAddr,
 		Handler:           router,
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 
 	go func() {
@@ -59,4 +171,55 @@ func main() {
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		slog.Error("graceful shutdown error", "error", err)
 	}
+}
+
+func runCleanupMode(
+	ctx context.Context,
+	authSvc *appauth.Service,
+	mediaSvc *appmedia.Service,
+	placeCache *postgres.PlaceCacheRepository,
+) {
+	const batchLimit = 1000
+	slog.Info("starting spotway batched cleanup job", "batch_limit", batchLimit)
+
+	var totalOrphans, totalSessions, totalCache int64
+	for {
+		n, err := mediaSvc.PurgePendingOrphans(ctx, 24*time.Hour, batchLimit)
+		if err != nil {
+			slog.Error("purge pending orphan media failed", "error", err)
+			break
+		}
+		totalOrphans += n
+		if n < batchLimit {
+			break
+		}
+	}
+	for {
+		n, err := authSvc.PurgeExpiredSessionsBatch(ctx, batchLimit)
+		if err != nil {
+			slog.Error("purge expired sessions failed", "error", err)
+			break
+		}
+		totalSessions += n
+		if n < batchLimit {
+			break
+		}
+	}
+	for {
+		n, err := placeCache.PurgeExpiredBatch(ctx, time.Now().UTC(), batchLimit)
+		if err != nil {
+			slog.Error("purge expired place cache failed", "error", err)
+			break
+		}
+		totalCache += n
+		if n < batchLimit {
+			break
+		}
+	}
+
+	slog.Info("spotway cleanup job finished",
+		"orphans_deleted", totalOrphans,
+		"sessions_deleted", totalSessions,
+		"place_cache_deleted", totalCache,
+	)
 }
