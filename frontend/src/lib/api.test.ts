@@ -29,6 +29,7 @@ describe("spotwayApi contract", () => {
             display_name: "林屿",
             email: "linyu@spotway.app",
             avatar_url: "",
+            access_status: "active",
           },
         }),
         { status: 200, headers: { "Content-Type": "application/json" } },
@@ -37,6 +38,7 @@ describe("spotwayApi contract", () => {
 
     const me = await spotwayApi.getMe();
     expect(me.email).toBe("linyu@spotway.app");
+    expect(me.access_status).toBe("active");
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const [url, init] = fetchMock.mock.calls[0];
     expect(url).toMatch(/\/api\/v1\/auth\/me$/);
@@ -153,5 +155,48 @@ describe("spotwayApi contract", () => {
     expect(id1).toMatch(v7Regex);
     expect(id2).toMatch(v7Regex);
     expect(id1).not.toBe(id2);
+  });
+
+  it("exposes invite error codes and ApiError predicate helpers", () => {
+    expect(API_ERROR_CODES.INVITE_REQUIRED).toBe(20005);
+    expect(API_ERROR_CODES.INVITE_CODE_INVALID).toBe(20006);
+    expect(API_ERROR_CODES.INVITE_CODE_UNAVAILABLE).toBe(20007);
+
+    const inviteReq = new ApiError(20005, "invite required", 403);
+    expect(inviteReq.isInviteRequired()).toBe(true);
+    expect(inviteReq.isInviteCodeInvalid()).toBe(false);
+
+    const invalid = new ApiError(20006, "invalid", 400);
+    expect(invalid.isInviteCodeInvalid()).toBe(true);
+
+    const unavail = new ApiError(20007, "unavailable", 400);
+    expect(unavail.isInviteCodeUnavailable()).toBe(true);
+
+    const rateLimByCode = new ApiError(10002, "rate limited", 429);
+    expect(rateLimByCode.isRateLimited()).toBe(true);
+    const rateLimByStatus = new ApiError(10500, "too many", 429);
+    expect(rateLimByStatus.isRateLimited()).toBe(true);
+  });
+
+  it("redeems invite code via POST /api/v1/auth/invite/redeem and parses access_status", async () => {
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          code: 0,
+          msg: "",
+          data: { access_status: "active" },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+
+    const result = await spotwayApi.redeemInviteCode("SPOT-2026-BETA");
+    expect(result).toEqual({ access_status: "active" });
+
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toMatch(/\/api\/v1\/auth\/invite\/redeem$/);
+    expect(init.method).toBe("POST");
+    expect(init.credentials).toBe("include");
+    expect(JSON.parse(init.body as string)).toEqual({ code: "SPOT-2026-BETA" });
   });
 });

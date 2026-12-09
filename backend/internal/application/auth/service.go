@@ -30,10 +30,11 @@ type Config struct {
 }
 
 type UserDTO struct {
-	ID          string `json:"id"`
-	DisplayName string `json:"display_name"`
-	Email       string `json:"email"`
-	AvatarURL   string `json:"avatar_url"`
+	ID           string `json:"id"`
+	DisplayName  string `json:"display_name"`
+	Email        string `json:"email"`
+	AvatarURL    string `json:"avatar_url"`
+	AccessStatus string `json:"access_status"`
 }
 
 type LoginStartResult struct {
@@ -47,6 +48,10 @@ type CallbackResult struct {
 	SessionToken string
 	RedirectURL  string
 	User         UserDTO
+}
+
+type RedeemInviteResult struct {
+	AccessStatus string `json:"access_status"`
 }
 
 type oauthStatePayload struct {
@@ -160,7 +165,12 @@ func (s *Service) AuthenticateSession(ctx context.Context, rawToken string) (*do
 	}
 	_, user, err := s.repo.FindActiveSessionByTokenHash(ctx, hashToken(rawToken), s.now())
 	if err != nil {
-		return nil, domain.ErrUnauthorized
+		if errors.Is(err, domain.ErrUnauthorized) ||
+			errors.Is(err, domain.ErrSessionExpired) ||
+			errors.Is(err, domain.ErrSessionRevoked) {
+			return nil, domain.ErrUnauthorized
+		}
+		return nil, err
 	}
 	return user, nil
 }
@@ -171,6 +181,26 @@ func (s *Service) GetCurrentUser(ctx context.Context, userID uuid.UUID) (UserDTO
 		return UserDTO{}, err
 	}
 	return toUserDTO(user), nil
+}
+
+func (s *Service) RedeemInviteCode(ctx context.Context, user *domain.User, rawCode string) (RedeemInviteResult, error) {
+	if user == nil {
+		return RedeemInviteResult{}, domain.ErrUnauthorized
+	}
+	if user.IsActive() {
+		return RedeemInviteResult{AccessStatus: domain.AccessStatusActive}, nil
+	}
+	normalized, err := domain.NormalizeInviteCode(rawCode)
+	if err != nil {
+		return RedeemInviteResult{}, err
+	}
+	if err := s.repo.RedeemInviteCode(ctx, user.ID(), normalized); err != nil {
+		if errors.Is(err, domain.ErrInviteCodeNotFound) {
+			return RedeemInviteResult{}, domain.ErrInviteCodeInvalid
+		}
+		return RedeemInviteResult{}, err
+	}
+	return RedeemInviteResult{AccessStatus: domain.AccessStatusActive}, nil
 }
 
 func (s *Service) Logout(ctx context.Context, rawToken string) error {
@@ -265,9 +295,10 @@ func hashToken(raw string) string {
 
 func toUserDTO(u *domain.User) UserDTO {
 	return UserDTO{
-		ID:          u.ID().String(),
-		DisplayName: u.DisplayName(),
-		Email:       u.Email().String(),
-		AvatarURL:   u.AvatarURL(),
+		ID:           u.ID().String(),
+		DisplayName:  u.DisplayName(),
+		Email:        u.Email().String(),
+		AvatarURL:    u.AvatarURL(),
+		AccessStatus: u.AccessStatus(),
 	}
 }

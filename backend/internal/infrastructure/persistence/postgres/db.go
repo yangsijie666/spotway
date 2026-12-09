@@ -17,11 +17,12 @@ func NewPool(ctx context.Context, databaseURL string, maxConns int32) (*pgxpool.
 	}
 
 	if maxConns <= 0 {
-		maxConns = 10
+		maxConns = 25
 	}
 	cfg.MaxConns = maxConns
-	cfg.MinConns = 1
+	cfg.MinConns = min(int32(4), maxConns)
 	cfg.MaxConnLifetime = 30 * time.Minute
+	cfg.MaxConnLifetimeJitter = 5 * time.Minute
 	cfg.MaxConnIdleTime = 5 * time.Minute
 	// Compatible with PgBouncer transaction pooling (avoids prepared statement conflicts across backend conns)
 	cfg.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol

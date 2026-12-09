@@ -1279,118 +1279,6 @@ textarea::placeholder {
   text-overflow: ellipsis;
 }
 
-/* Signed-Out / Sign-In Screen */
-.sw-auth-screen {
-  min-height: 100dvh;
-  display: grid;
-  place-items: center;
-  padding: 24px 16px;
-  background: #FAFAFA;
-}
-
-.sw-auth-card {
-  width: 100%;
-  max-width: 380px;
-  padding: 32px 28px 28px;
-  border-radius: 16px;
-  background: #FFFFFF;
-  border: 1px solid var(--border);
-  box-shadow: 0 12px 32px -12px rgba(26, 27, 30, 0.08), 0 1px 3px rgba(26, 27, 30, 0.04);
-  display: flex;
-  flex-direction: column;
-  align-items: stretch;
-}
-
-.sw-auth-brand {
-  display: flex;
-  justify-content: center;
-  margin-bottom: 20px;
-}
-
-.sw-auth-logo-svg {
-  height: 46px;
-  width: auto;
-}
-
-.sw-auth-title {
-  margin: 0;
-  text-align: center;
-  font-size: 18px;
-  font-weight: var(--weight-semibold);
-  letter-spacing: -0.015em;
-  color: var(--foreground);
-}
-
-.sw-auth-subtitle {
-  margin: 6px 0 24px;
-  text-align: center;
-  font-size: 13px;
-  color: var(--muted-foreground);
-}
-
-.sw-auth-form {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-}
-
-.sw-auth-field {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.sw-auth-label {
-  font-size: 12px;
-  font-weight: var(--weight-medium);
-  color: var(--foreground);
-}
-
-.sw-auth-input {
-  height: 38px;
-  padding: 0 12px;
-  border-radius: 9px;
-  border: 1px solid var(--border-strong);
-  background: #FFFFFF;
-  font-family: var(--font-sans);
-  font-size: 13.5px;
-  color: var(--foreground);
-  outline: none;
-  transition: border-color 140ms ease, box-shadow 140ms ease;
-}
-
-.sw-auth-input:focus {
-  border-color: #1A1B1E;
-  box-shadow: 0 0 0 3px rgba(26, 27, 30, 0.09);
-}
-
-.sw-auth-submit-btn {
-  appearance: none;
-  border: none;
-  height: 38px;
-  border-radius: 9px;
-  background: #1A1B1E;
-  color: #FFFFFF;
-  font-family: var(--font-sans);
-  font-size: 13.5px;
-  font-weight: var(--weight-semibold);
-  cursor: pointer;
-  transition: background-color 140ms ease, transform 120ms ease;
-}
-
-.sw-auth-submit-btn:hover {
-  background: #2D2F36;
-}
-
-.sw-auth-submit-btn:active {
-  transform: scale(0.985);
-}
-
-.sw-auth-submit-btn:focus-visible {
-  outline: 2px solid var(--primary);
-  outline-offset: 2px;
-}
-
 .sw-kpi-pill {
   display: inline-flex;
   align-items: center;
@@ -22537,5 +22425,79 @@ button.sw-lp-place-card-icon:focus-visible {
     align-items: center;
     justify-content: space-between;
     gap: 8px;
+  }
+}
+
+/* ============================================================
+   Auth Split Showcase Cartographic Animations & Scoped Dark Tokens
+   ============================================================ */
+@keyframes sw-compass-rotate {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes sw-dash-crawl {
+  from {
+    stroke-dashoffset: 0;
+  }
+  to {
+    stroke-dashoffset: -104;
+  }
+}
+
+.sw-compass-spin {
+  animation: sw-compass-rotate 72s linear infinite;
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+.sw-dash-flow {
+  animation: sw-dash-crawl 14s linear infinite;
+}
+
+.sw-dash-flow-slow {
+  animation: sw-dash-crawl 22s linear infinite;
+}
+
+/* Scoped obsidian ground for AuthSplitShell dark mode (leaves workspace .dark #151515 untouched) */
+.dark .sw-auth-shell {
+  --background: #0B0C0F;
+  --foreground: oklch(96% 0 0);
+  --card: #14161C;
+  --card-foreground: var(--foreground);
+  --popover: var(--background);
+  --popover-foreground: var(--foreground);
+  --secondary: var(--card);
+  --secondary-foreground: var(--foreground);
+  --muted: var(--card);
+  --muted-foreground: oklch(64% 0 0);
+  --border: rgb(255 255 255 / 0.08);
+  --border-strong: rgb(255 255 255 / 0.15);
+  --input: var(--border-strong);
+  --primary: #f5f5f5;
+  --primary-foreground: #0B0C0F;
+  --accent: #f5f5f5;
+  --accent-fg: #0B0C0F;
+  --accent-foreground: var(--accent-fg);
+  --glass-bg: rgb(20 22 28 / 0.72);
+  --glass-border: rgb(255 255 255 / 0.1);
+  --ring: rgb(255 255 255 / 0.24);
+  --tw-ring-offset-color: var(--background);
+}
+
+.sw-auth-shell ::selection {
+  background: rgba(232, 93, 63, 0.2);
+  color: var(--foreground);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sw-compass-spin,
+  .sw-dash-flow,
+  .sw-dash-flow-slow {
+    animation: none;
   }
 }

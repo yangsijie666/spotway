@@ -219,3 +219,229 @@ func TestMigration000002_RoundTripAndConstraints(t *testing.T) {
 		t.Fatalf("commit migration test tx: %v", err)
 	}
 }
+
+func TestMigration000004_RoundTripAndConstraints(t *testing.T) {
+	conn, _ := openTestConn(t)
+	ctx := context.Background()
+
+	schemaName := "mig004_test_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	if _, err := conn.Exec(ctx, "CREATE SCHEMA "+schemaName); err != nil {
+		t.Fatalf("create isolated test schema: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = conn.Exec(context.Background(), "DROP SCHEMA IF EXISTS "+schemaName+" CASCADE")
+	})
+
+	migrationsDir := filepath.Join("..", "..", "..", "..", "migrations")
+	up002, err := os.ReadFile(filepath.Join(migrationsDir, "000002_init_trip_planner.up.sql"))
+	if err != nil {
+		t.Fatalf("read 000002 up migration: %v", err)
+	}
+	up003, err := os.ReadFile(filepath.Join(migrationsDir, "000003_allow_transport_end_day.up.sql"))
+	if err != nil {
+		t.Fatalf("read 000003 up migration: %v", err)
+	}
+	up004, err := os.ReadFile(filepath.Join(migrationsDir, "000004_add_invite_codes_and_user_access.up.sql"))
+	if err != nil {
+		t.Fatalf("read 000004 up migration: %v", err)
+	}
+	down004, err := os.ReadFile(filepath.Join(migrationsDir, "000004_add_invite_codes_and_user_access.down.sql"))
+	if err != nil {
+		t.Fatalf("read 000004 down migration: %v", err)
+	}
+
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin migration test tx: %v", err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+
+	if _, err := tx.Exec(ctx, "SET LOCAL search_path TO "+schemaName); err != nil {
+		t.Fatalf("set local search_path: %v", err)
+	}
+	if _, err := tx.Exec(ctx, string(up002)); err != nil {
+		t.Fatalf("execute 000002 up: %v", err)
+	}
+	if _, err := tx.Exec(ctx, string(up003)); err != nil {
+		t.Fatalf("execute 000003 up: %v", err)
+	}
+
+	// Pre-seed a legacy user before 000004 runs
+	legacyUserID := uuid.New()
+	legacyCreatedAt := time.Date(2026, 11, 1, 10, 0, 0, 0, time.UTC)
+	if _, err := tx.Exec(ctx,
+		`INSERT INTO users (id, email, display_name, created_at, updated_at) VALUES ($1, $2, $3, $4, $4)`,
+		legacyUserID, "legacy@spotway.app", "Legacy User", legacyCreatedAt,
+	); err != nil {
+		t.Fatalf("insert legacy user: %v", err)
+	}
+
+	// First run of 000004.up.sql: backfills legacy users
+	if _, err := tx.Exec(ctx, string(up004)); err != nil {
+		t.Fatalf("execute 000004 up (first run): %v", err)
+	}
+
+	var legacyActivatedAt *time.Time
+	if err := tx.QueryRow(ctx, `SELECT activated_at FROM users WHERE id = $1`, legacyUserID).Scan(&legacyActivatedAt); err != nil {
+		t.Fatalf("query legacy activated_at: %v", err)
+	}
+	if legacyActivatedAt == nil || !legacyActivatedAt.Equal(legacyCreatedAt) {
+		t.Fatalf("expected legacy user activated_at=%v, got %v", legacyCreatedAt, legacyActivatedAt)
+	}
+
+	// Insert a new waitlisted user (activated_at IS NULL) and re-run 000004.up.sql
+	waitlistedUserID := uuid.New()
+	if _, err := tx.Exec(ctx,
+		`INSERT INTO users (id, email, display_name) VALUES ($1, $2, $3)`,
+		waitlistedUserID, "waitlist@spotway.app", "Waitlisted User",
+	); err != nil {
+		t.Fatalf("insert waitlisted user: %v", err)
+	}
+	if _, err := tx.Exec(ctx, string(up004)); err != nil {
+		t.Fatalf("execute 000004 up (second run): %v", err)
+	}
+
+	var waitlistedActivatedAt *time.Time
+	if err := tx.QueryRow(ctx, `SELECT activated_at FROM users WHERE id = $1`, waitlistedUserID).Scan(&waitlistedActivatedAt); err != nil {
+		t.Fatalf("query waitlisted activated_at: %v", err)
+	}
+	if waitlistedActivatedAt != nil {
+		t.Fatalf("expected second run of 000004 NOT to activate new waitlisted user, got %v", waitlistedActivatedAt)
+	}
+
+	// Verify schema hygiene: no users.access_status, no invite_codes.updated_at, fillfactor=70, expected indexes
+	var hasAccessStatusCol bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM information_schema.columns
+			WHERE table_schema = $1 AND table_name = 'users' AND column_name = 'access_status'
+		)
+	`, schemaName).Scan(&hasAccessStatusCol); err != nil || hasAccessStatusCol {
+		t.Fatalf("users.access_status must not exist (exists=%v, err=%v)", hasAccessStatusCol, err)
+	}
+
+	var hasUpdatedAtCol bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM information_schema.columns
+			WHERE table_schema = $1 AND table_name = 'invite_codes' AND column_name = 'updated_at'
+		)
+	`, schemaName).Scan(&hasUpdatedAtCol); err != nil || hasUpdatedAtCol {
+		t.Fatalf("invite_codes.updated_at must not exist (exists=%v, err=%v)", hasUpdatedAtCol, err)
+	}
+
+	var relOptions []string
+	if err := tx.QueryRow(ctx, `
+		SELECT COALESCE(c.reloptions, '{}')
+		FROM pg_class c
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = $1 AND c.relname = 'invite_codes'
+	`, schemaName).Scan(&relOptions); err != nil {
+		t.Fatalf("query invite_codes reloptions: %v", err)
+	}
+	hasFillfactor70 := false
+	for _, opt := range relOptions {
+		if opt == "fillfactor=70" {
+			hasFillfactor70 = true
+		}
+	}
+	if !hasFillfactor70 {
+		t.Fatalf("expected invite_codes fillfactor=70, got %v", relOptions)
+	}
+
+	var idxRedemptionsExists bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM pg_indexes
+			WHERE schemaname = $1 AND tablename = 'invite_redemptions' AND indexname = 'idx_invite_redemptions_code_redeemed'
+		)
+	`, schemaName).Scan(&idxRedemptionsExists); err != nil || !idxRedemptionsExists {
+		t.Fatalf("expected idx_invite_redemptions_code_redeemed to exist (err=%v)", err)
+	}
+
+	expectConstraintErr := func(label, sql string, args ...any) {
+		t.Helper()
+		if _, err := tx.Exec(ctx, "SAVEPOINT sp_expect_err"); err != nil {
+			t.Fatalf("%s: savepoint: %v", label, err)
+		}
+		_, execErr := tx.Exec(ctx, sql, args...)
+		if execErr == nil {
+			t.Fatalf("%s: expected error, got nil", label)
+		}
+		if _, err := tx.Exec(ctx, "ROLLBACK TO SAVEPOINT sp_expect_err"); err != nil {
+			t.Fatalf("%s: rollback savepoint: %v", label, err)
+		}
+	}
+
+	// Verify invite_codes CHECK and UNIQUE constraints
+	codeID := uuid.New()
+	expectConstraintErr("lowercase invite code", `INSERT INTO invite_codes (id, code, max_uses) VALUES ($1, 'spot-abcd', 1)`, uuid.New())
+	expectConstraintErr("untrimmed invite code", `INSERT INTO invite_codes (id, code, max_uses) VALUES ($1, ' SPOT-ABCD ', 1)`, uuid.New())
+	expectConstraintErr("short invite code", `INSERT INTO invite_codes (id, code, max_uses) VALUES ($1, 'ABC', 1)`, uuid.New())
+	expectConstraintErr("zero max_uses", `INSERT INTO invite_codes (id, code, max_uses) VALUES ($1, 'SPOT-ZERO', 0)`, uuid.New())
+	expectConstraintErr("used_count exceeds max_uses", `INSERT INTO invite_codes (id, code, max_uses, used_count) VALUES ($1, 'SPOT-OVER', 1, 2)`, uuid.New())
+
+	if _, err := tx.Exec(ctx,
+		`INSERT INTO invite_codes (id, code, max_uses) VALUES ($1, 'SPOT-7K9M-2PXQ', 2)`,
+		codeID,
+	); err != nil {
+		t.Fatalf("insert valid invite_code: %v", err)
+	}
+	expectConstraintErr("duplicate invite code", `INSERT INTO invite_codes (id, code, max_uses) VALUES ($1, 'SPOT-7K9M-2PXQ', 1)`, uuid.New())
+
+	// Verify invite_redemptions PK(user_id), ON DELETE RESTRICT on invite_code_id, ON DELETE CASCADE on user_id
+	if _, err := tx.Exec(ctx,
+		`INSERT INTO invite_redemptions (user_id, invite_code_id) VALUES ($1, $2)`,
+		waitlistedUserID, codeID,
+	); err != nil {
+		t.Fatalf("insert valid invite_redemption: %v", err)
+	}
+	expectConstraintErr("duplicate user_id in invite_redemptions",
+		`INSERT INTO invite_redemptions (user_id, invite_code_id) VALUES ($1, $2)`,
+		waitlistedUserID, codeID,
+	)
+	expectConstraintErr("delete invite_code referenced by invite_redemptions",
+		`DELETE FROM invite_codes WHERE id = $1`,
+		codeID,
+	)
+
+	// Deleting user cascades to invite_redemptions
+	if _, err := tx.Exec(ctx, `DELETE FROM users WHERE id = $1`, waitlistedUserID); err != nil {
+		t.Fatalf("delete user should cascade invite_redemptions: %v", err)
+	}
+	var redemptionCount int
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM invite_redemptions WHERE user_id = $1`, waitlistedUserID).Scan(&redemptionCount); err != nil {
+		t.Fatalf("count redemptions after user delete: %v", err)
+	}
+	if redemptionCount != 0 {
+		t.Fatalf("expected 0 redemptions after user cascade delete, got %d", redemptionCount)
+	}
+
+	// Execute 000004.down.sql and verify clean rollback
+	if _, err := tx.Exec(ctx, string(down004)); err != nil {
+		t.Fatalf("execute 000004 down: %v", err)
+	}
+	var remainingInviteTables int
+	if err := tx.QueryRow(ctx, `
+		SELECT count(*) FROM information_schema.tables
+		WHERE table_schema = $1 AND table_name IN ('invite_codes', 'invite_redemptions')
+	`, schemaName).Scan(&remainingInviteTables); err != nil {
+		t.Fatalf("count invite tables after down: %v", err)
+	}
+	if remainingInviteTables != 0 {
+		t.Fatalf("expected 0 invite tables after down, got %d", remainingInviteTables)
+	}
+	var hasActivatedAtCol bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM information_schema.columns
+			WHERE table_schema = $1 AND table_name = 'users' AND column_name = 'activated_at'
+		)
+	`, schemaName).Scan(&hasActivatedAtCol); err != nil || hasActivatedAtCol {
+		t.Fatalf("expected users.activated_at dropped after down (exists=%v, err=%v)", hasActivatedAtCol, err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit migration 000004 test tx: %v", err)
+	}
+}

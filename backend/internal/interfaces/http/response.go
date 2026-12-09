@@ -20,6 +20,9 @@ const (
 	CodeInvalidOAuthState     = 20002
 	CodeForbidden             = 20003
 	CodeVerifiedEmailRequired = 20004
+	CodeInviteRequired        = 20005
+	CodeInviteCodeInvalid     = 20006
+	CodeInviteCodeUnavailable = 20007
 	CodeNotFound              = 30001
 	CodeVersionConflict       = 30002
 	CodeCategoryImmutable     = 30003
@@ -45,6 +48,9 @@ var errorSpecs = map[int]errorSpec{
 	CodeInvalidOAuthState:     {http.StatusBadRequest, "invalid or expired oauth state"},
 	CodeForbidden:             {http.StatusForbidden, "access forbidden"},
 	CodeVerifiedEmailRequired: {http.StatusBadRequest, "verified email address is required"},
+	CodeInviteRequired:        {http.StatusForbidden, "invite code required to access workspace"},
+	CodeInviteCodeInvalid:     {http.StatusBadRequest, "invite code is invalid"},
+	CodeInviteCodeUnavailable: {http.StatusBadRequest, "invite code is expired, revoked, or exhausted"},
 	CodeNotFound:              {http.StatusNotFound, "resource not found"},
 	CodeVersionConflict:       {http.StatusConflict, "version conflict, please refresh and retry"},
 	CodeCategoryImmutable:     {http.StatusBadRequest, "item category cannot be changed after creation"},
@@ -119,6 +125,10 @@ func writeDomainError(w http.ResponseWriter, err error) {
 		writeBusinessError(w, CodeForbidden, "")
 	case errors.Is(err, domainAuth.ErrVerifiedEmailRequired):
 		writeBusinessError(w, CodeVerifiedEmailRequired, "")
+	case errors.Is(err, domainAuth.ErrInviteCodeInvalid):
+		writeBusinessError(w, CodeInviteCodeInvalid, "")
+	case errors.Is(err, domainAuth.ErrInviteCodeUnavailable):
+		writeBusinessError(w, CodeInviteCodeUnavailable, "")
 	case errors.Is(err, domainMedia.ErrMediaNotFound):
 		writeBusinessError(w, CodeMediaNotFound, "")
 	case errors.Is(err, domainMedia.ErrMediaTooLarge):

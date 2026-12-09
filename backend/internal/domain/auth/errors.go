@@ -11,4 +11,8 @@ var (
 	ErrForbidden             = errors.New("access forbidden")
 	ErrUserNotFound          = errors.New("user not found")
 	ErrInvalidIdentity       = errors.New("invalid oauth identity")
+	ErrInviteCodeInvalid     = errors.New("invite code is invalid")
+	ErrInviteCodeUnavailable = errors.New("invite code is expired, revoked, or exhausted")
+	ErrInviteCodeNotFound    = errors.New("invite code not found")
+	ErrInviteCodeConflict    = errors.New("invite code already exists")
 )

@@ -17,8 +17,8 @@ func TestLoad_Defaults(t *testing.T) {
 	if cfg.HTTPAddr != ":8080" {
 		t.Fatalf("expected default HTTPAddr :8080, got %q", cfg.HTTPAddr)
 	}
-	if cfg.PGPoolMaxConns != 10 {
-		t.Fatalf("expected default PGPoolMaxConns 10, got %d", cfg.PGPoolMaxConns)
+	if cfg.PGPoolMaxConns != 25 {
+		t.Fatalf("expected default PGPoolMaxConns 25, got %d", cfg.PGPoolMaxConns)
 	}
 	if cfg.CookieSecure {
 		t.Fatalf("expected default CookieSecure false")

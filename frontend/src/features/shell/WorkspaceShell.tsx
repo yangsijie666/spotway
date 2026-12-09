@@ -35,6 +35,7 @@ import {
 } from "@/domain/helpers";
 import { resolveTimezoneFromCoords } from "@/lib/timezone";
 import {
+  API_ERROR_CODES,
   ApiError,
   confirmedToApiLoc,
   domainBackupsToApi,
@@ -59,9 +60,13 @@ import { ItemMutationQueue } from "@/lib/itemMutationQueue";
 import {
   AppTopBar,
   MobileKpiSummaryBar,
-  SpotWayBrandLogo,
   type WorkspaceUser,
 } from "./AppTopBar";
+import { AuthSplitShell } from "../auth/AuthSplitShell";
+import { AuthErrorView } from "../auth/AuthErrorView";
+import { LoginView } from "../auth/LoginView";
+import { WaitlistView } from "../auth/WaitlistView";
+import { OAUTH_ERROR_COPY } from "../auth/showcaseData";
 import { TripEditModal } from "./TripEditModal";
 import { ConfirmDialog, type ConfirmRequest } from "./ConfirmDialog";
 import { UndoToastBar, type ToastMessage } from "./UndoToastBar";
@@ -82,7 +87,12 @@ import {
   type LocationPreviewState,
 } from "@/components/LocationPreviewModal";
 
-type AuthState = "loading" | "authenticated" | "unauthenticated" | "error";
+type AuthState =
+  | "loading"
+  | "authenticated"
+  | "waitlisted"
+  | "unauthenticated"
+  | "error";
 
 interface UndoAction {
   execute: () => Promise<void>;
@@ -90,6 +100,17 @@ interface UndoAction {
 
 export interface WorkspaceShellProps {
   initialView?: TopView;
+  onNavigate?: (url: string) => void;
+}
+
+function formatBootstrapError(err: unknown): string {
+  if (err instanceof ApiError) {
+    if (err.code === API_ERROR_CODES.INTERNAL_ERROR || err.httpStatus >= 500) {
+      return "服务暂时不可用，未能获取账号状态，请稍后重试。";
+    }
+    return "请求异常，未能获取账号状态，请稍后重试。";
+  }
+  return "网络连接异常，未能获取账号状态。";
 }
 
 function authUserToWorkspaceUser(dto: AuthUserDTO): WorkspaceUser {
@@ -132,31 +153,16 @@ function resolveTransportEndDayForTarget(
   return nextArrIdx > targetIdx ? (daysList[nextArrIdx]?.id ?? null) : null;
 }
 
-const OAUTH_ERROR_COPY: Record<string, string> = {
-  oauth_verified_email_required: "请先在 GitHub 账号中验证主邮箱后再登录",
-  oauth_state_invalid: "登录状态校验失败，请重新点击登录",
-  oauth_upstream_failed: "GitHub 授权服务暂时不可用，请稍后重试",
-  oauth_denied: "已取消 GitHub 授权登录",
-};
-
-const GitHubMark: React.FC = () => (
-  <svg
-    width="16"
-    height="16"
-    viewBox="0 0 16 16"
-    fill="currentColor"
-    aria-hidden="true"
-  >
-    <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z" />
-  </svg>
-);
-
 const WorkspaceShellInner: React.FC<WorkspaceShellProps> = ({
   initialView = "schedule",
+  onNavigate,
 }) => {
   const [authState, setAuthState] = useState<AuthState>("loading");
   const [loadError, setLoadError] = useState<string | null>(null);
   const [oauthBanner, setOauthBanner] = useState<string | null>(null);
+  const [oauthSubmitting, setOauthSubmitting] = useState(false);
+  const [retryingAuth, setRetryingAuth] = useState(false);
+  const [signingOutWaitlist, setSigningOutWaitlist] = useState(false);
   const [currentUser, setCurrentUser] = useState<WorkspaceUser | null>(null);
 
   const [store, setStore] = useState<StoreData | null>(null);
@@ -283,36 +289,146 @@ const WorkspaceShellInner: React.FC<WorkspaceShellProps> = ({
     setDrawerSyncSeq((s) => s + 1);
   }, []);
 
-  const bootstrap = useCallback(async () => {
-    setAuthState("loading");
-    setLoadError(null);
-    try {
-      const me = await spotwayApi.getMe();
-      setCurrentUser(authUserToWorkspaceUser(me));
-      await hydrateWorkspace();
-      setAuthState("authenticated");
-    } catch (err) {
-      if (err instanceof ApiError && err.isUnauthorized()) {
-        resetClientSessionState();
-        setAuthState("unauthenticated");
-        return;
+  const bootstrap = useCallback(
+    async (isRetry = false) => {
+      if (isRetry) {
+        setRetryingAuth(true);
+      } else {
+        setAuthState("loading");
       }
-      setLoadError(err instanceof Error ? err.message : "加载行程失败，请稍后重试");
-      setAuthState("error");
-    }
-  }, [hydrateWorkspace, resetClientSessionState]);
+      setLoadError(null);
+      try {
+        const me = await spotwayApi.getMe();
+        setCurrentUser(authUserToWorkspaceUser(me));
+        if (me.access_status !== "active") {
+          setAuthState("waitlisted");
+          return;
+        }
+        await hydrateWorkspace();
+        setAuthState("authenticated");
+      } catch (err) {
+        if (err instanceof ApiError && err.isUnauthorized()) {
+          resetClientSessionState();
+          setAuthState("unauthenticated");
+          return;
+        }
+        if (err instanceof ApiError && err.isInviteRequired()) {
+          setAuthState("waitlisted");
+          return;
+        }
+        setLoadError(formatBootstrapError(err));
+        setAuthState("error");
+      } finally {
+        if (isRetry) {
+          setRetryingAuth(false);
+        }
+      }
+    },
+    [hydrateWorkspace, resetClientSessionState],
+  );
 
   useEffect(() => {
     void bootstrap();
   }, [bootstrap]);
+
+  const handleGitHubLogin = useCallback(() => {
+    setOauthSubmitting(true);
+    const loginUrl = spotwayApi.getGitHubLoginUrl("/");
+    if (onNavigate) {
+      onNavigate(loginUrl);
+      return;
+    }
+    if (typeof window !== "undefined") {
+      window.location.assign(loginUrl);
+    }
+  }, [onNavigate]);
+
+  const handleRedeemInviteCode = useCallback(
+    async (
+      normalizedCode: string,
+    ): Promise<{ ok: true } | { ok: false; message: string }> => {
+      try {
+        await spotwayApi.redeemInviteCode(normalizedCode);
+      } catch (err) {
+        if (err instanceof ApiError) {
+          if (err.isUnauthorized()) {
+            resetClientSessionState();
+            setOauthSubmitting(false);
+            setAuthState("unauthenticated");
+            pushToast({ title: "登录状态已失效，请重新登录", tone: "error" });
+            return { ok: false, message: "登录状态已失效，请重新登录" };
+          }
+          if (err.isInviteCodeInvalid()) {
+            return { ok: false, message: "邀请码无效，请核对后重试" };
+          }
+          if (err.isInviteCodeUnavailable()) {
+            return { ok: false, message: "该邀请码已过期或已用完" };
+          }
+          if (err.isRateLimited()) {
+            return { ok: false, message: "尝试过于频繁，请稍后再试" };
+          }
+          return { ok: false, message: "服务暂时不可用，请稍后重试" };
+        }
+        return { ok: false, message: "网络连接异常，请稍后重试" };
+      }
+
+      void (async () => {
+        try {
+          await Promise.all([
+            hydrateWorkspace(),
+            new Promise((resolve) => window.setTimeout(resolve, 420)),
+          ]);
+          setAuthState("authenticated");
+          pushToast({
+            title: "邀请码验证通过，欢迎使用标点旅行",
+            tone: "success",
+          });
+        } catch (err) {
+          if (err instanceof ApiError && err.isUnauthorized()) {
+            resetClientSessionState();
+            setOauthSubmitting(false);
+            setAuthState("unauthenticated");
+            pushToast({ title: "登录状态已失效，请重新登录", tone: "error" });
+            return;
+          }
+          setLoadError(formatBootstrapError(err));
+          setAuthState("error");
+        }
+      })();
+      return { ok: true };
+    },
+    [hydrateWorkspace, pushToast, resetClientSessionState],
+  );
+
+  const handleWaitlistSignOut = useCallback(() => {
+    void (async () => {
+      setSigningOutWaitlist(true);
+      try {
+        await spotwayApi.logout();
+      } catch {
+        // Complete local sign-out even if the session was already cleared server-side
+      } finally {
+        resetClientSessionState();
+        setOauthSubmitting(false);
+        setSigningOutWaitlist(false);
+        setAuthState("unauthenticated");
+        pushToast({ title: "已退出登录", tone: "normal" });
+      }
+    })();
+  }, [pushToast, resetClientSessionState]);
 
   const handleApiError = useCallback(
     (err: unknown, fallbackTitle = "操作失败") => {
       if (err instanceof ApiError) {
         if (err.isUnauthorized()) {
           resetClientSessionState();
+          setOauthSubmitting(false);
           setAuthState("unauthenticated");
           pushToast({ title: "登录状态已失效，请重新登录", tone: "error" });
+          return;
+        }
+        if (err.isInviteRequired()) {
+          setAuthState("waitlisted");
           return;
         }
         if (err.isVersionConflict()) {
@@ -1725,70 +1841,56 @@ const WorkspaceShellInner: React.FC<WorkspaceShellProps> = ({
     );
   }
 
-  if (authState === "error") {
-    return (
-      <div className="sw-auth-screen">
-        <main className="sw-auth-card" aria-labelledby="sw_err_heading">
-          <div className="sw-auth-brand">
-            <SpotWayBrandLogo className="sw-auth-logo-svg" />
-          </div>
-          <h1 id="sw_err_heading" className="sw-auth-title">
-            暂时无法加载行程
-          </h1>
-          <p className="sw-auth-subtitle">{loadError ?? "请检查网络连接后重试"}</p>
-          <button
-            type="button"
-            className="sw-auth-submit-btn"
-            onClick={() => void bootstrap()}
-          >
-            重新加载
-          </button>
-        </main>
-        <UndoToastBar
-          toasts={toasts}
-          onDismiss={handleDismissToast}
-          onUndo={(id) => void handleUndo(id)}
-        />
-      </div>
-    );
-  }
+  if (
+    authState === "error" ||
+    authState === "waitlisted" ||
+    authState === "unauthenticated" ||
+    !store ||
+    !currentUser ||
+    !tripBudgetAnalytics
+  ) {
+    const activeViewKey =
+      authState === "error"
+        ? "error"
+        : authState === "waitlisted" && currentUser
+          ? "waitlisted"
+          : "login";
 
-  if (authState === "unauthenticated" || !store || !currentUser || !tripBudgetAnalytics) {
-    const githubLoginUrl = spotwayApi.getGitHubLoginUrl("/");
     return (
-      <div className="sw-auth-screen">
-        <main className="sw-auth-card" aria-labelledby="sw_auth_heading">
-          <div className="sw-auth-brand">
-            <SpotWayBrandLogo className="sw-auth-logo-svg" />
-          </div>
-          <h1 id="sw_auth_heading" className="sw-auth-title">
-            登录 SpotWay
-          </h1>
-          <p className="sw-auth-subtitle">把想去的地方，变成走得通的行程</p>
-
-          {oauthBanner && (
-            <div className="sw-inline-error mb-3.5 text-center" role="alert">
-              {oauthBanner}
-            </div>
+      <>
+        <AuthSplitShell viewKey={activeViewKey}>
+          {activeViewKey === "error" ? (
+            <AuthErrorView
+              message={loadError ?? "网络连接异常，未能获取账号状态。"}
+              retrying={retryingAuth}
+              onRetry={() => void bootstrap(true)}
+            />
+          ) : activeViewKey === "waitlisted" && currentUser ? (
+            <WaitlistView
+              user={{
+                displayName: currentUser.name,
+                email: currentUser.email,
+                avatarUrl: currentUser.avatar,
+              }}
+              signingOut={signingOutWaitlist}
+              onRedeem={handleRedeemInviteCode}
+              onSignOut={handleWaitlistSignOut}
+            />
+          ) : (
+            <LoginView
+              oauthError={oauthBanner}
+              submitting={oauthSubmitting}
+              onGitHubLogin={handleGitHubLogin}
+            />
           )}
-
-          <div className="sw-auth-form">
-            <a
-              href={githubLoginUrl}
-              className="sw-auth-submit-btn inline-flex items-center justify-center gap-2 no-underline"
-            >
-              <GitHubMark />
-              <span>使用 GitHub 登录</span>
-            </a>
-          </div>
-        </main>
+        </AuthSplitShell>
 
         <UndoToastBar
           toasts={toasts}
           onDismiss={handleDismissToast}
           onUndo={(id) => void handleUndo(id)}
         />
-      </div>
+      </>
     );
   }
 

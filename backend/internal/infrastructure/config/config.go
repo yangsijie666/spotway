@@ -37,7 +37,7 @@ func Load() Config {
 	return Config{
 		HTTPAddr:             envOrDefault("HTTP_ADDR", ":8080"),
 		DatabaseURL:          envOrDefault("DATABASE_URL", "postgres://spotway:spotway_dev@localhost:5432/spotway?sslmode=disable"),
-		PGPoolMaxConns:       envInt32OrDefault("PG_POOL_MAX_CONNS", 10),
+		PGPoolMaxConns:       envInt32OrDefault("PG_POOL_MAX_CONNS", 25),
 		CORSAllowedOrigin:    envOrDefault("CORS_ALLOWED_ORIGIN", "http://localhost:3000"),
 		AppBaseURL:           strings.TrimRight(envOrDefault("APP_BASE_URL", "http://localhost:8080"), "/"),
 		FrontendBaseURL:      strings.TrimRight(envOrDefault("FRONTEND_BASE_URL", "http://localhost:3000"), "/"),

@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -35,8 +36,12 @@ func (f *fakeOAuthProvider) FetchUserProfile(_ context.Context, _ string) (domai
 }
 
 type memAuthRepo struct {
-	users    map[uuid.UUID]*domain.User
-	sessions map[string]*domain.Session
+	users          map[uuid.UUID]*domain.User
+	sessions       map[string]*domain.Session
+	findSessionErr error
+	redeemErr      error
+	redeemCalls    int
+	lastRedeemCode string
 }
 
 func newMemAuthRepo() *memAuthRepo {
@@ -74,6 +79,9 @@ func (m *memAuthRepo) CreateSession(_ context.Context, s *domain.Session) error 
 }
 
 func (m *memAuthRepo) FindActiveSessionByTokenHash(_ context.Context, tokenHash string, now time.Time) (*domain.Session, *domain.User, error) {
+	if m.findSessionErr != nil {
+		return nil, nil, m.findSessionErr
+	}
 	s, ok := m.sessions[tokenHash]
 	if !ok {
 		return nil, nil, domain.ErrUnauthorized
@@ -97,6 +105,18 @@ func (m *memAuthRepo) RevokeSessionByTokenHash(_ context.Context, tokenHash stri
 
 func (m *memAuthRepo) PurgeExpiredSessionsBatch(_ context.Context, _ time.Time, _ int) (int64, error) {
 	return 0, nil
+}
+
+func (m *memAuthRepo) RedeemInviteCode(_ context.Context, userID uuid.UUID, normalizedCode string) error {
+	m.redeemCalls++
+	m.lastRedeemCode = normalizedCode
+	if m.redeemErr != nil {
+		return m.redeemErr
+	}
+	if u, ok := m.users[userID]; ok {
+		u.Activate(time.Now().UTC())
+	}
+	return nil
 }
 
 func TestAuthService_StartLoginOpenRedirectSanitizationAndCallback(t *testing.T) {
@@ -199,5 +219,263 @@ func TestAuthService_RejectsEmptyOAuthStateSecret(t *testing.T) {
 	}
 	if _, err := svc.CompleteGitHubCallback(context.Background(), "c1", "n1", "payload.sig"); !errors.Is(err, domain.ErrInvalidOAuthState) {
 		t.Fatalf("expected ErrInvalidOAuthState when verifying with empty secret, got %v", err)
+	}
+}
+
+func TestAuthService_AuthenticateSessionPropagatesInfraErrors(t *testing.T) {
+	repo := newMemAuthRepo()
+	svc := NewService(repo, &fakeOAuthProvider{}, Config{
+		AppBaseURL:       "http://localhost:8080",
+		FrontendBaseURL:  "http://localhost:3000",
+		OAuthStateSecret: "super-secret-32-bytes-hmac-key!!",
+	})
+
+	// Empty token -> ErrUnauthorized
+	if _, err := svc.AuthenticateSession(context.Background(), "   "); !errors.Is(err, domain.ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized for empty token, got %v", err)
+	}
+
+	// Known auth errors -> ErrUnauthorized
+	for _, authErr := range []error{domain.ErrUnauthorized, domain.ErrSessionExpired, domain.ErrSessionRevoked} {
+		repo.findSessionErr = authErr
+		if _, err := svc.AuthenticateSession(context.Background(), "some-token"); !errors.Is(err, domain.ErrUnauthorized) {
+			t.Fatalf("expected ErrUnauthorized for %v, got %v", authErr, err)
+		}
+	}
+
+	// DB / PgBouncer infra error MUST propagate untouched (never swallowed into ErrUnauthorized)
+	infraErr := errors.New("pgbouncer pool exhausted")
+	repo.findSessionErr = infraErr
+	_, err := svc.AuthenticateSession(context.Background(), "some-token")
+	if !errors.Is(err, infraErr) {
+		t.Fatalf("expected infra error %v propagated, got %v", infraErr, err)
+	}
+	if errors.Is(err, domain.ErrUnauthorized) {
+		t.Fatalf("infra error must NOT match ErrUnauthorized")
+	}
+}
+
+func TestAuthService_UserDTOExposesAccessStatusWithoutActivatedAt(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	repo := newMemAuthRepo()
+	u, err := domain.NewUser("linyu@spotway.app", "林屿", "", now)
+	if err != nil {
+		t.Fatalf("NewUser: %v", err)
+	}
+	repo.users[u.ID()] = u
+
+	svc := NewService(repo, &fakeOAuthProvider{}, Config{
+		AppBaseURL:       "http://localhost:8080",
+		FrontendBaseURL:  "http://localhost:3000",
+		OAuthStateSecret: "super-secret-32-bytes-hmac-key!!",
+	})
+
+	dto, err := svc.GetCurrentUser(context.Background(), u.ID())
+	if err != nil {
+		t.Fatalf("GetCurrentUser waitlisted: %v", err)
+	}
+	if dto.AccessStatus != domain.AccessStatusWaitlisted {
+		t.Fatalf("expected access_status=waitlisted, got %q", dto.AccessStatus)
+	}
+
+	raw, _ := json.Marshal(dto)
+	var m map[string]any
+	_ = json.Unmarshal(raw, &m)
+	if _, hasActivatedAt := m["activated_at"]; hasActivatedAt {
+		t.Fatalf("UserDTO JSON must NOT expose activated_at: %s", string(raw))
+	}
+	if m["access_status"] != "waitlisted" {
+		t.Fatalf("expected JSON access_status=waitlisted, got %v", m["access_status"])
+	}
+
+	u.Activate(now.Add(time.Minute))
+	dtoActive, err := svc.GetCurrentUser(context.Background(), u.ID())
+	if err != nil {
+		t.Fatalf("GetCurrentUser active: %v", err)
+	}
+	if dtoActive.AccessStatus != domain.AccessStatusActive {
+		t.Fatalf("expected access_status=active, got %q", dtoActive.AccessStatus)
+	}
+}
+
+func TestAuthService_RedeemInviteCode_ShortCircuitNormalizationAndErrors(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	repo := newMemAuthRepo()
+	svc := NewService(repo, &fakeOAuthProvider{}, Config{
+		AppBaseURL:       "http://localhost:8080",
+		FrontendBaseURL:  "http://localhost:3000",
+		OAuthStateSecret: "super-secret-32-bytes-hmac-key!!",
+	})
+
+	// 1. Nil user -> ErrUnauthorized
+	if _, err := svc.RedeemInviteCode(context.Background(), nil, "SPOT-2026-BETA"); !errors.Is(err, domain.ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized for nil user, got %v", err)
+	}
+
+	// 2. Active user -> zero-lock short-circuit with 0 repo calls (even with bogus code)
+	activeUser, _ := domain.NewUser("active@spotway.app", "Active", "", now)
+	activeUser.Activate(now)
+	res, err := svc.RedeemInviteCode(context.Background(), activeUser, "   ")
+	if err != nil {
+		t.Fatalf("expected active user short-circuit nil error, got %v", err)
+	}
+	if res.AccessStatus != domain.AccessStatusActive {
+		t.Fatalf("expected access_status=active, got %q", res.AccessStatus)
+	}
+	if repo.redeemCalls != 0 {
+		t.Fatalf("expected 0 repo calls on active short-circuit, got %d", repo.redeemCalls)
+	}
+
+	// 3. Waitlisted user with invalid format -> ErrInviteCodeInvalid with 0 repo calls
+	waitUser, _ := domain.NewUser("wait@spotway.app", "Wait", "", now)
+	repo.users[waitUser.ID()] = waitUser
+	if _, err := svc.RedeemInviteCode(context.Background(), waitUser, "bad"); !errors.Is(err, domain.ErrInviteCodeInvalid) {
+		t.Fatalf("expected ErrInviteCodeInvalid for short code, got %v", err)
+	}
+	if repo.redeemCalls != 0 {
+		t.Fatalf("expected 0 repo calls for malformed code, got %d", repo.redeemCalls)
+	}
+
+	// 4. Repo returns ErrInviteCodeNotFound -> normalized to ErrInviteCodeInvalid (anti-enumeration)
+	repo.redeemErr = domain.ErrInviteCodeNotFound
+	if _, err := svc.RedeemInviteCode(context.Background(), waitUser, "  spot-2026-nope "); !errors.Is(err, domain.ErrInviteCodeInvalid) {
+		t.Fatalf("expected ErrInviteCodeInvalid for NotFound, got %v", err)
+	}
+	if repo.lastRedeemCode != "SPOT-2026-NOPE" {
+		t.Fatalf("expected normalized code SPOT-2026-NOPE, got %q", repo.lastRedeemCode)
+	}
+
+	// 5. Repo returns ErrInviteCodeUnavailable -> preserved
+	repo.redeemErr = domain.ErrInviteCodeUnavailable
+	if _, err := svc.RedeemInviteCode(context.Background(), waitUser, "spot-2026-full"); !errors.Is(err, domain.ErrInviteCodeUnavailable) {
+		t.Fatalf("expected ErrInviteCodeUnavailable preserved, got %v", err)
+	}
+
+	// 6. Repo succeeds -> returns RedeemInviteResult{"access_status":"active"}
+	repo.redeemErr = nil
+	res, err = svc.RedeemInviteCode(context.Background(), waitUser, "  spot-2026-beta  ")
+	if err != nil {
+		t.Fatalf("expected redeem success, got %v", err)
+	}
+	if res.AccessStatus != domain.AccessStatusActive {
+		t.Fatalf("expected access_status=active, got %q", res.AccessStatus)
+	}
+	raw, _ := json.Marshal(res)
+	if string(raw) != `{"access_status":"active"}` {
+		t.Fatalf("expected exact minimal JSON {\"access_status\":\"active\"}, got %s", string(raw))
+	}
+}
+
+type memInviteAdminRepo struct {
+	codes            map[string]*domain.InviteCode
+	failConflicts    int
+	createCalls      int
+	lastFilter       domain.InviteCodeListFilter
+	lastRevokedCodes []string
+}
+
+func newMemInviteAdminRepo() *memInviteAdminRepo {
+	return &memInviteAdminRepo{codes: map[string]*domain.InviteCode{}}
+}
+
+func (m *memInviteAdminRepo) CreateInviteCodes(_ context.Context, codes []*domain.InviteCode) error {
+	m.createCalls++
+	if m.failConflicts > 0 {
+		m.failConflicts--
+		return domain.ErrInviteCodeConflict
+	}
+	for _, c := range codes {
+		if _, exists := m.codes[c.Code()]; exists {
+			return domain.ErrInviteCodeConflict
+		}
+	}
+	for _, c := range codes {
+		m.codes[c.Code()] = c
+	}
+	return nil
+}
+
+func (m *memInviteAdminRepo) ListInviteCodes(_ context.Context, filter domain.InviteCodeListFilter) ([]domain.InviteCodeSummary, error) {
+	m.lastFilter = filter
+	out := make([]domain.InviteCodeSummary, 0, len(m.codes))
+	for _, c := range m.codes {
+		out = append(out, domain.InviteCodeSummary{Code: c})
+	}
+	return out, nil
+}
+
+func (m *memInviteAdminRepo) RevokeInviteCode(_ context.Context, normalizedCode string) (*domain.InviteCode, error) {
+	m.lastRevokedCodes = append(m.lastRevokedCodes, normalizedCode)
+	c, ok := m.codes[normalizedCode]
+	if !ok {
+		return nil, domain.ErrInviteCodeNotFound
+	}
+	now := time.Now().UTC()
+	return domain.RehydrateInviteCode(c.ID(), c.Code(), c.MaxUses(), c.UsedCount(), c.ExpiresAt(), &now, c.Note(), c.CreatedAt())
+}
+
+func TestInviteAdminService_CreateRetryBoundsListAndRevoke(t *testing.T) {
+	repo := newMemInviteAdminRepo()
+	svc := NewInviteAdminService(repo)
+
+	// Invalid count bounds & custom code mutual exclusion
+	if _, err := svc.CreateInviteCodes(context.Background(), CreateInviteCodesCommand{Count: 0, MaxUses: 1}); !errors.Is(err, domain.ErrInviteCodeInvalid) {
+		t.Fatalf("expected ErrInviteCodeInvalid for count=0, got %v", err)
+	}
+	if _, err := svc.CreateInviteCodes(context.Background(), CreateInviteCodesCommand{Count: 1001, MaxUses: 1}); !errors.Is(err, domain.ErrInviteCodeInvalid) {
+		t.Fatalf("expected ErrInviteCodeInvalid for count=1001, got %v", err)
+	}
+	if _, err := svc.CreateInviteCodes(context.Background(), CreateInviteCodesCommand{Count: 2, MaxUses: 1, CustomCode: "SPOT-CUSTOM"}); !errors.Is(err, domain.ErrInviteCodeInvalid) {
+		t.Fatalf("expected ErrInviteCodeInvalid for custom code with count>1, got %v", err)
+	}
+
+	// Custom code with count=1 succeeds and normalizes
+	custom, err := svc.CreateInviteCodes(context.Background(), CreateInviteCodesCommand{Count: 1, MaxUses: 5, CustomCode: "  spot-vip-01 ", Note: "vip"})
+	if err != nil || len(custom) != 1 || custom[0].Code() != "SPOT-VIP-01" {
+		t.Fatalf("custom code creation failed: codes=%v err=%v", custom, err)
+	}
+
+	// Random batch up to 1000 succeeds
+	batch1000, err := svc.CreateInviteCodes(context.Background(), CreateInviteCodesCommand{Count: 1000, MaxUses: 1, Note: "big-batch"})
+	if err != nil || len(batch1000) != 1000 {
+		t.Fatalf("expected 1000 generated codes, got len=%d err=%v", len(batch1000), err)
+	}
+
+	// Conflict retry: succeeds when conflicts happen 5 times (within max 5 retries)
+	repo.createCalls = 0
+	repo.failConflicts = 5
+	retried, err := svc.CreateInviteCodes(context.Background(), CreateInviteCodesCommand{Count: 3, MaxUses: 1})
+	if err != nil || len(retried) != 3 {
+		t.Fatalf("expected retry to succeed within 5 retries, got len=%d err=%v", len(retried), err)
+	}
+	if repo.createCalls != 6 {
+		t.Fatalf("expected 1 initial + 5 retries = 6 calls, got %d", repo.createCalls)
+	}
+
+	// Conflict retry exhausted after 5 retries -> returns ErrInviteCodeConflict
+	repo.createCalls = 0
+	repo.failConflicts = 6
+	if _, err := svc.CreateInviteCodes(context.Background(), CreateInviteCodesCommand{Count: 2, MaxUses: 1}); !errors.Is(err, domain.ErrInviteCodeConflict) {
+		t.Fatalf("expected ErrInviteCodeConflict after retry exhaustion, got %v", err)
+	}
+
+	// List defaults limit to 50 and rejects >200 or unknown status
+	if _, err := svc.ListInviteCodes(context.Background(), domain.InviteCodeListFilter{}); err != nil {
+		t.Fatalf("ListInviteCodes default failed: %v", err)
+	}
+	if repo.lastFilter.Limit != 50 {
+		t.Fatalf("expected default limit 50, got %d", repo.lastFilter.Limit)
+	}
+	if _, err := svc.ListInviteCodes(context.Background(), domain.InviteCodeListFilter{Limit: 201}); !errors.Is(err, domain.ErrInviteCodeInvalid) {
+		t.Fatalf("expected ErrInviteCodeInvalid for limit=201, got %v", err)
+	}
+	if _, err := svc.ListInviteCodes(context.Background(), domain.InviteCodeListFilter{Status: "bogus"}); !errors.Is(err, domain.ErrInviteCodeInvalid) {
+		t.Fatalf("expected ErrInviteCodeInvalid for unknown status, got %v", err)
+	}
+
+	// Revoke normalizes code
+	rev, err := svc.RevokeInviteCode(context.Background(), "  spot-vip-01 ")
+	if err != nil || rev.RevokedAt() == nil {
+		t.Fatalf("RevokeInviteCode failed: rev=%v err=%v", rev, err)
 	}
 }

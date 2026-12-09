@@ -2,6 +2,7 @@ package http
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -49,10 +50,25 @@ func (h *AuthHandler) RequireSession(next http.Handler) http.Handler {
 		}
 		user, err := h.svc.AuthenticateSession(r.Context(), cookie.Value)
 		if err != nil {
-			writeBusinessError(w, CodeUnauthorized, "")
+			writeDomainError(w, err)
 			return
 		}
 		next.ServeHTTP(w, r.WithContext(ContextWithUser(r.Context(), user)))
+	})
+}
+
+func (h *AuthHandler) RequireActiveUser(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user, ok := CurrentUserFromContext(r.Context())
+		if !ok {
+			writeBusinessError(w, CodeUnauthorized, "")
+			return
+		}
+		if !user.IsActive() {
+			writeBusinessError(w, CodeInviteRequired, "")
+			return
+		}
+		next.ServeHTTP(w, r)
 	})
 }
 
@@ -141,10 +157,11 @@ func (h *AuthHandler) Me(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, appauth.UserDTO{
-		ID:          user.ID().String(),
-		DisplayName: user.DisplayName(),
-		Email:       user.Email().String(),
-		AvatarURL:   user.AvatarURL(),
+		ID:           user.ID().String(),
+		DisplayName:  user.DisplayName(),
+		Email:        user.Email().String(),
+		AvatarURL:    user.AvatarURL(),
+		AccessStatus: user.AccessStatus(),
 	})
 }
 
@@ -167,4 +184,28 @@ func (h *AuthHandler) Logout(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{
 		"logged_out": true,
 	})
+}
+
+type redeemInviteRequest struct {
+	Code string `json:"code"`
+}
+
+func (h *AuthHandler) RedeemInvite(w http.ResponseWriter, r *http.Request) {
+	user, ok := CurrentUserFromContext(r.Context())
+	if !ok {
+		writeBusinessError(w, CodeUnauthorized, "")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	var req redeemInviteRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeBusinessError(w, CodeInvalidArgument, "invalid json payload")
+		return
+	}
+	res, err := h.svc.RedeemInviteCode(r.Context(), user, req.Code)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }

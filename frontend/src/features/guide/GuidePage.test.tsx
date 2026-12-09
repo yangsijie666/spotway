@@ -193,6 +193,7 @@ describe("GuidePage, Gallery & Lightbox (T11)", () => {
       display_name: "林屿",
       email: "linyu@example.com",
       avatar_url: "",
+      access_status: "active",
     });
     vi.spyOn(spotwayApi, "getTrip").mockResolvedValueOnce(agg);
     vi.spyOn(spotwayApi, "getFxRates").mockResolvedValueOnce({

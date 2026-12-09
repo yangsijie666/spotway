@@ -3,6 +3,14 @@ services:
     image: postgres:16-alpine
     container_name: spotway-postgres
     restart: unless-stopped
+    command:
+      - postgres
+      - -c
+      - statement_timeout=5s
+      - -c
+      - lock_timeout=2s
+      - -c
+      - idle_in_transaction_session_timeout=10s
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-spotway}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-spotway_dev}
@@ -13,6 +21,7 @@ services:
       - spotway_pg_data:/var/lib/postgresql/data
       - ./backend/migrations/000002_init_trip_planner.up.sql:/docker-entrypoint-initdb.d/000002_init_trip_planner.up.sql:ro
       - ./backend/migrations/000003_allow_transport_end_day.up.sql:/docker-entrypoint-initdb.d/000003_allow_transport_end_day.up.sql:ro
+      - ./backend/migrations/000004_add_invite_codes_and_user_access.up.sql:/docker-entrypoint-initdb.d/000004_add_invite_codes_and_user_access.up.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-spotway} -d ${POSTGRES_DB:-spotway}"]
       interval: 5s
@@ -34,7 +43,7 @@ services:
       DB_NAME: ${POSTGRES_DB:-spotway}
       POOL_MODE: transaction
       MAX_CLIENT_CONN: 1000
-      DEFAULT_POOL_SIZE: 25
+      DEFAULT_POOL_SIZE: 40
       AUTH_TYPE: scram-sha-256
     ports:
       - "${PGBOUNCER_PORT:-6432}:5432"
