@@ -445,3 +445,212 @@ func TestMigration000004_RoundTripAndConstraints(t *testing.T) {
 		t.Fatalf("commit migration 000004 test tx: %v", err)
 	}
 }
+
+func TestMigration000005_RoundTripAndConstraints(t *testing.T) {
+	conn, _ := openTestConn(t)
+	ctx := context.Background()
+
+	schemaName := "mig005_test_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	if _, err := conn.Exec(ctx, "CREATE SCHEMA "+schemaName); err != nil {
+		t.Fatalf("create isolated test schema: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = conn.Exec(context.Background(), "DROP SCHEMA IF EXISTS "+schemaName+" CASCADE")
+	})
+
+	migrationsDir := filepath.Join("..", "..", "..", "..", "migrations")
+	readMig := func(name string) string {
+		t.Helper()
+		b, err := os.ReadFile(filepath.Join(migrationsDir, name))
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		return string(b)
+	}
+	up002 := readMig("000002_init_trip_planner.up.sql")
+	up004 := readMig("000004_add_invite_codes_and_user_access.up.sql")
+	up005 := readMig("000005_add_cli_auth.up.sql")
+	down005 := readMig("000005_add_cli_auth.down.sql")
+
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin tx: %v", err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+
+	if _, err := tx.Exec(ctx, "SET LOCAL search_path TO "+schemaName); err != nil {
+		t.Fatalf("set search_path: %v", err)
+	}
+	for _, sqlStr := range []string{up002, up004, up005, up005} {
+		if _, err := tx.Exec(ctx, sqlStr); err != nil {
+			t.Fatalf("execute migration: %v", err)
+		}
+	}
+
+	// Verify cli_auth_requests column count (13) and absence of consumed_at / updated_at
+	var reqColCount int
+	if err := tx.QueryRow(ctx, `
+		SELECT count(*) FROM information_schema.columns
+		WHERE table_schema = $1 AND table_name = 'cli_auth_requests'
+	`, schemaName).Scan(&reqColCount); err != nil || reqColCount != 13 {
+		t.Fatalf("expected cli_auth_requests to have 13 columns, got %d (err=%v)", reqColCount, err)
+	}
+	var forbiddenCols int
+	if err := tx.QueryRow(ctx, `
+		SELECT count(*) FROM information_schema.columns
+		WHERE table_schema = $1 AND table_name = 'cli_auth_requests'
+		  AND column_name IN ('consumed_at', 'updated_at')
+	`, schemaName).Scan(&forbiddenCols); err != nil || forbiddenCols != 0 {
+		t.Fatalf("cli_auth_requests must not have consumed_at or updated_at (count=%d, err=%v)", forbiddenCols, err)
+	}
+
+	// Verify cli_auth_requests has NO foreign keys (eliminates DELETE users Seq Scan)
+	var reqFKCount int
+	if err := tx.QueryRow(ctx, `
+		SELECT count(*) FROM information_schema.table_constraints
+		WHERE table_schema = $1 AND table_name = 'cli_auth_requests' AND constraint_type = 'FOREIGN KEY'
+	`, schemaName).Scan(&reqFKCount); err != nil || reqFKCount != 0 {
+		t.Fatalf("cli_auth_requests must have 0 FKs, got %d (err=%v)", reqFKCount, err)
+	}
+
+	// Verify cli_auth_requests indexes: PK + uq_cli_auth_requests_token_hash + idx_cli_auth_requests_expires_at (no auth_code_hash index)
+	var reqIdxCount int
+	if err := tx.QueryRow(ctx, `
+		SELECT count(*) FROM pg_indexes
+		WHERE schemaname = $1 AND tablename = 'cli_auth_requests'
+	`, schemaName).Scan(&reqIdxCount); err != nil || reqIdxCount != 3 {
+		t.Fatalf("expected 3 indexes (PK + 2 secondary) on cli_auth_requests, got %d (err=%v)", reqIdxCount, err)
+	}
+
+	// Verify cli_tokens fillfactor=80 and non-partial idx_cli_tokens_user_created
+	var relOpts []string
+	if err := tx.QueryRow(ctx, `
+		SELECT COALESCE(c.reloptions, '{}')
+		FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = $1 AND c.relname = 'cli_tokens'
+	`, schemaName).Scan(&relOpts); err != nil {
+		t.Fatalf("query cli_tokens reloptions: %v", err)
+	}
+	hasFF80 := false
+	for _, o := range relOpts {
+		if o == "fillfactor=80" {
+			hasFF80 = true
+		}
+	}
+	if !hasFF80 {
+		t.Fatalf("expected cli_tokens fillfactor=80, got %v", relOpts)
+	}
+
+	var isUserCreatedNonPartial bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1
+			FROM pg_index i
+			JOIN pg_class ic ON ic.oid = i.indexrelid
+			JOIN pg_namespace n ON n.oid = ic.relnamespace
+			WHERE n.nspname = $1
+			  AND ic.relname = 'idx_cli_tokens_user_created'
+			  AND i.indpred IS NULL
+		)
+	`, schemaName).Scan(&isUserCreatedNonPartial); err != nil || !isUserCreatedNonPartial {
+		t.Fatalf("expected non-partial idx_cli_tokens_user_created (exists=%v, err=%v)", isUserCreatedNonPartial, err)
+	}
+
+	var isRevokedPartial bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1
+			FROM pg_index i
+			JOIN pg_class ic ON ic.oid = i.indexrelid
+			JOIN pg_namespace n ON n.oid = ic.relnamespace
+			WHERE n.nspname = $1
+			  AND ic.relname = 'idx_cli_tokens_revoked_at'
+			  AND i.indpred IS NOT NULL
+		)
+	`, schemaName).Scan(&isRevokedPartial); err != nil || !isRevokedPartial {
+		t.Fatalf("expected partial idx_cli_tokens_revoked_at (exists=%v, err=%v)", isRevokedPartial, err)
+	}
+
+	expectConstraintErr := func(label, sql string, args ...any) {
+		t.Helper()
+		if _, err := tx.Exec(ctx, "SAVEPOINT sp_cli"); err != nil {
+			t.Fatalf("%s savepoint: %v", label, err)
+		}
+		_, execErr := tx.Exec(ctx, sql, args...)
+		if execErr == nil {
+			t.Fatalf("%s: expected constraint error, got nil", label)
+		}
+		if _, err := tx.Exec(ctx, "ROLLBACK TO SAVEPOINT sp_cli"); err != nil {
+			t.Fatalf("%s rollback savepoint: %v", label, err)
+		}
+	}
+
+	now := time.Now().UTC()
+	hash1 := strings.Repeat("a", 64)
+	chal := "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+	state := "q8vX2nK9pL4mR7wT1zY6bC3dF5hJ0kM"
+
+	// Invalid status and approved with NULL fields must fail CHECK
+	expectConstraintErr("invalid status", `
+		INSERT INTO cli_auth_requests (id, request_token_hash, user_code, device_name, callback_url, state, code_challenge, status, expires_at)
+		VALUES ($1, $2, 'K7M2-P9QX', 'Mac', 'http://127.0.0.1:54321/callback', $3, $4, 'expired', $5)
+	`, uuid.New(), hash1, state, chal, now.Add(10*time.Minute))
+
+	expectConstraintErr("approved without auth_code_hash", `
+		INSERT INTO cli_auth_requests (id, request_token_hash, user_code, device_name, callback_url, state, code_challenge, status, handled_by_user_id, expires_at)
+		VALUES ($1, $2, 'K7M2-P9QX', 'Mac', 'http://127.0.0.1:54321/callback', $3, $4, 'approved', $5, $6)
+	`, uuid.New(), hash1, state, chal, uuid.New(), now.Add(10*time.Minute))
+
+	// Valid insert + duplicate request_token_hash check
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO cli_auth_requests (id, request_token_hash, user_code, device_name, callback_url, state, code_challenge, expires_at)
+		VALUES ($1, $2, 'K7M2-P9QX', 'Mac', 'http://127.0.0.1:54321/callback', $3, $4, $5)
+	`, uuid.New(), hash1, state, chal, now.Add(10*time.Minute)); err != nil {
+		t.Fatalf("insert valid cli_auth_request: %v", err)
+	}
+	expectConstraintErr("duplicate request_token_hash", `
+		INSERT INTO cli_auth_requests (id, request_token_hash, user_code, device_name, callback_url, state, code_challenge, expires_at)
+		VALUES ($1, $2, 'K7M2-P9QY', 'Mac', 'http://127.0.0.1:54321/callback', $3, $4, $5)
+	`, uuid.New(), hash1, state, chal, now.Add(10*time.Minute))
+
+	// Insert user + cli_token -> verify unique token_hash and ON DELETE CASCADE
+	userID := uuid.New()
+	if _, err := tx.Exec(ctx, `INSERT INTO users (id, email, display_name, activated_at) VALUES ($1, 'cli@spotway.app', 'CLI', $2)`, userID, now); err != nil {
+		t.Fatalf("insert user: %v", err)
+	}
+	tokHash := strings.Repeat("b", 64)
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO cli_tokens (id, user_id, token_hash, device_name, last_used_at, expires_at)
+		VALUES ($1, $2, $3, 'MacBook', $4, $5)
+	`, uuid.New(), userID, tokHash, now, now.Add(90*24*time.Hour)); err != nil {
+		t.Fatalf("insert cli_token: %v", err)
+	}
+	expectConstraintErr("duplicate cli_tokens.token_hash", `
+		INSERT INTO cli_tokens (id, user_id, token_hash, device_name, last_used_at, expires_at)
+		VALUES ($1, $2, $3, 'MacBook2', $4, $5)
+	`, uuid.New(), userID, tokHash, now, now.Add(90*24*time.Hour))
+
+	if _, err := tx.Exec(ctx, `DELETE FROM users WHERE id = $1`, userID); err != nil {
+		t.Fatalf("delete user cascade: %v", err)
+	}
+	var remainingToks int
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM cli_tokens WHERE user_id = $1`, userID).Scan(&remainingToks); err != nil || remainingToks != 0 {
+		t.Fatalf("expected 0 cli_tokens after user delete, got %d (err=%v)", remainingToks, err)
+	}
+
+	// Execute down migration and verify clean removal
+	if _, err := tx.Exec(ctx, down005); err != nil {
+		t.Fatalf("execute 000005 down: %v", err)
+	}
+	var remainingTables int
+	if err := tx.QueryRow(ctx, `
+		SELECT count(*) FROM information_schema.tables
+		WHERE table_schema = $1 AND table_name IN ('cli_auth_requests', 'cli_tokens')
+	`, schemaName).Scan(&remainingTables); err != nil || remainingTables != 0 {
+		t.Fatalf("expected 0 cli tables after down, got %d (err=%v)", remainingTables, err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit migration 000005 test tx: %v", err)
+	}
+}

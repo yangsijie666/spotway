@@ -21,11 +21,25 @@ func TestCoordTransform_RoundTripAccuracyAndBounds(t *testing.T) {
 	if !IsInMainlandChina(39.9042, 116.4074) {
 		t.Fatalf("expected Beijing to be in Mainland China")
 	}
-	if IsInMainlandChina(35.00192, 135.76695) {
-		t.Fatalf("expected Kyoto to be outside Mainland China")
+	if !IsInMainlandChina(18.2528, 109.5120) || !IsInMainlandChina(42.8913, 129.5089) {
+		t.Fatalf("expected Sanya and Yanji to be in Mainland China")
 	}
-	if IsInMainlandChina(51.5074, -0.1278) {
-		t.Fatalf("expected London to be outside Mainland China")
+	for _, overseas := range []struct {
+		name     string
+		lat, lng float64
+	}{
+		{"Kyoto", 35.00192, 135.76695},
+		{"Fukuoka", 33.5902, 130.4017},
+		{"Okinawa", 26.2124, 127.6809},
+		{"Seoul", 37.5665, 126.9780},
+		{"Jeju", 33.4996, 126.5312},
+		{"Hanoi", 21.0285, 105.8542},
+		{"Chiang Mai", 18.7883, 98.9853},
+		{"London", 51.5074, -0.1278},
+	} {
+		if IsInMainlandChina(overseas.lat, overseas.lng) {
+			t.Fatalf("expected %s (%f, %f) to be outside Mainland China", overseas.name, overseas.lat, overseas.lng)
+		}
 	}
 
 	if err := ValidateCoords(91, 0); err == nil {

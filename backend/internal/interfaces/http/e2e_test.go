@@ -798,3 +798,291 @@ func TestGiteeOAuthAndCrossProviderAccountLinkE2E(t *testing.T) {
 		t.Fatalf("expected 1 default trip day for new gitee user, got %d %v", rec.Code, env)
 	}
 }
+
+func TestCLIAuthE2E_HandshakeBearerTripMediaAndRevoke(t *testing.T) {
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		dsn = "postgres://spotway:spotway_dev@localhost:6432/spotway?sslmode=disable"
+	}
+	ctx := context.Background()
+	pool, err := postgres.NewPool(ctx, dsn, 10)
+	if err != nil {
+		t.Skipf("postgres/pgbouncer unavailable at %s: %v", dsn, err)
+	}
+	t.Cleanup(pool.Close)
+
+	s3Endpoint := os.Getenv("TEST_S3_ENDPOINT")
+	if s3Endpoint == "" {
+		s3Endpoint = "http://localhost:9000"
+	}
+	store, err := storage.NewS3ObjectStore(storage.S3Config{
+		Endpoint:        s3Endpoint,
+		PublicEndpoint:  s3Endpoint,
+		UsePathStyle:    true,
+		Region:          "us-east-1",
+		Bucket:          "spotway-media",
+		AccessKeyID:     "spotway_minio",
+		SecretAccessKey: "spotway_minio_dev",
+	})
+	if err != nil {
+		t.Fatalf("NewS3ObjectStore: %v", err)
+	}
+	if err := store.EnsureBucket(ctx); err != nil {
+		t.Skipf("local S3 unavailable: %v", err)
+	}
+
+	tz, err := infraplace.NewTZFResolver()
+	if err != nil {
+		t.Fatalf("NewTZFResolver: %v", err)
+	}
+
+	uniq := uuid.NewString()[:8]
+	userEmail, _ := domainAuth.NewEmail("cli-e2e-" + uniq + "@spotway.app")
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `DELETE FROM users WHERE email = $1`, userEmail.String())
+	})
+
+	oauthProvider := &stubOAuthProvider{
+		profile: domainAuth.OAuthIdentityProfile{
+			Provider:       domainAuth.ProviderGitHub,
+			ProviderUserID: "cli-e2e-" + uniq,
+			ProviderLogin:  "cli-e2e-" + uniq,
+			DisplayName:    "林屿 CLI",
+			VerifiedEmail:  userEmail,
+			AvatarURL:      "https://avatars.example/cli.png",
+		},
+	}
+
+	authRepo := postgres.NewAuthRepository(pool)
+	cliAuthRepo := postgres.NewCLIAuthRepository(pool)
+	tripRepo := postgres.NewTripRepository(pool)
+	mediaRepo := postgres.NewMediaRepository(pool)
+
+	const frontendOrigin = "http://localhost:3000"
+	authSvc := appauth.NewService(authRepo, oauthProvider, appauth.Config{
+		AppBaseURL:       "http://localhost:8080",
+		FrontendBaseURL:  frontendOrigin,
+		OAuthStateSecret: "cli-e2e-oauth-state-secret-32-by!",
+	})
+	cliAuthSvc := appauth.NewCLIAuthService(cliAuthRepo, appauth.CLIConfig{
+		FrontendBaseURL: frontendOrigin,
+	})
+	tripSvc := apptrip.NewService(tripRepo, mediaRepo, store, tz)
+	mediaSvc := appmedia.NewService(mediaRepo, store)
+
+	router := NewRouter(RouterDeps{
+		Auth:          NewAuthHandler(authSvc, false).WithCLIAuth(cliAuthSvc),
+		Trip:          NewTripHandler(tripSvc),
+		Media:         NewMediaHandler(mediaSvc),
+		AllowedOrigin: frontendOrigin,
+	})
+
+	// 1. Browser OAuth login + invite code activation
+	loginRec := httptest.NewRecorder()
+	router.ServeHTTP(loginRec, httptest.NewRequest(http.MethodGet, "/api/v1/auth/github/login?redirect=%2Fcli-auth", nil))
+	if loginRec.Code != http.StatusFound {
+		t.Fatalf("oauth login expected 302, got %d", loginRec.Code)
+	}
+	loc, _ := url.Parse(loginRec.Header().Get("Location"))
+	stateNonce := loc.Query().Get("state")
+	var stateCookie *http.Cookie
+	for _, c := range loginRec.Result().Cookies() {
+		if c.Name == OAuthStateCookieName {
+			stateCookie = c
+		}
+	}
+	cbReq := httptest.NewRequest(http.MethodGet, "/api/v1/auth/github/callback?code=ghcode&state="+url.QueryEscape(stateNonce), nil)
+	cbReq.AddCookie(stateCookie)
+	cbRec := httptest.NewRecorder()
+	router.ServeHTTP(cbRec, cbReq)
+	if cbRec.Code != http.StatusFound {
+		t.Fatalf("oauth callback expected 302, got %d", cbRec.Code)
+	}
+	var sessionCookie *http.Cookie
+	for _, c := range cbRec.Result().Cookies() {
+		if c.Name == SessionCookieName {
+			sessionCookie = c
+		}
+	}
+	if sessionCookie == nil {
+		t.Fatal("missing session cookie after OAuth login")
+	}
+
+	invCode, err := domainAuth.NewInviteCode("CLIE-"+strings.ToUpper(uniq), 1, nil, "cli e2e", time.Now().UTC())
+	if err != nil {
+		t.Fatalf("NewInviteCode: %v", err)
+	}
+	inviteAdminRepo := postgres.NewInviteAdminRepository(pool)
+	if err := inviteAdminRepo.CreateInviteCodes(ctx, []*domainAuth.InviteCode{invCode}); err != nil {
+		t.Fatalf("CreateInviteCodes: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `DELETE FROM invite_redemptions WHERE invite_code_id = $1`, invCode.ID())
+		_, _ = pool.Exec(context.Background(), `DELETE FROM invite_codes WHERE id = $1`, invCode.ID())
+	})
+
+	redeemReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/invite/redeem", strings.NewReader(`{"code":"`+invCode.Code()+`"}`))
+	redeemReq.AddCookie(sessionCookie)
+	redeemRec := httptest.NewRecorder()
+	router.ServeHTTP(redeemRec, redeemReq)
+	if redeemRec.Code != http.StatusOK {
+		t.Fatalf("redeem invite failed: %d %s", redeemRec.Code, redeemRec.Body.String())
+	}
+
+	// 2. CLI POST /api/v1/auth/cli/start
+	const (
+		rfcVerifier  = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+		rfcChallenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+	)
+	startRec := httptest.NewRecorder()
+	router.ServeHTTP(startRec, httptest.NewRequest(
+		http.MethodPost,
+		"/api/v1/auth/cli/start",
+		strings.NewReader(`{"device_name":"MacBook-E2E","callback_url":"http://127.0.0.1:54321/callback","state":"q8vX2nK9pL4mR7wT1zY6bC3dF5hJ0kM","code_challenge":"`+rfcChallenge+`"}`),
+	))
+	if startRec.Code != http.StatusCreated {
+		t.Fatalf("cli start failed: %d %s", startRec.Code, startRec.Body.String())
+	}
+	var startEnv struct {
+		Data appauth.StartCLIAuthResult `json:"data"`
+	}
+	_ = json.Unmarshal(startRec.Body.Bytes(), &startEnv)
+	reqID := startEnv.Data.RequestID
+
+	// 3. Browser GET /api/v1/auth/cli/requests/{id} and POST /approve
+	getReq := httptest.NewRequest(http.MethodGet, "/api/v1/auth/cli/requests/"+reqID, nil)
+	getReq.AddCookie(sessionCookie)
+	getRec := httptest.NewRecorder()
+	router.ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusOK || !strings.Contains(getRec.Body.String(), `"status":"pending"`) {
+		t.Fatalf("cli get request failed: %d %s", getRec.Code, getRec.Body.String())
+	}
+
+	appReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/cli/requests/"+reqID+"/approve", nil)
+	appReq.AddCookie(sessionCookie)
+	appReq.Header.Set("Origin", frontendOrigin)
+	appReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	appRec := httptest.NewRecorder()
+	router.ServeHTTP(appRec, appReq)
+	if appRec.Code != http.StatusOK {
+		t.Fatalf("cli approve failed: %d %s", appRec.Code, appRec.Body.String())
+	}
+	var appEnv struct {
+		Data appauth.ApproveCLIAuthResult `json:"data"`
+	}
+	_ = json.Unmarshal(appRec.Body.Bytes(), &appEnv)
+	cbURL, _ := url.Parse(appEnv.Data.RedirectURL)
+	authCode := cbURL.Query().Get("code")
+
+	// 4. CLI POST /api/v1/auth/cli/token
+	tokBody, _ := json.Marshal(map[string]string{
+		"request_id":    reqID,
+		"code":          authCode,
+		"code_verifier": rfcVerifier,
+	})
+	tokRec := httptest.NewRecorder()
+	router.ServeHTTP(tokRec, httptest.NewRequest(http.MethodPost, "/api/v1/auth/cli/token", bytes.NewReader(tokBody)))
+	if tokRec.Code != http.StatusOK {
+		t.Fatalf("cli token exchange failed: %d %s", tokRec.Code, tokRec.Body.String())
+	}
+	var tokEnv struct {
+		Data appauth.ExchangeCLITokenResult `json:"data"`
+	}
+	_ = json.Unmarshal(tokRec.Body.Bytes(), &tokEnv)
+	bearer := tokEnv.Data.AccessToken
+	sessionID := tokEnv.Data.Session.ID
+
+	// 5. Bearer accesses GET /api/v1/trip, POST /api/v1/media, GET /api/v1/media/{id}
+	tripReq := httptest.NewRequest(http.MethodGet, "/api/v1/trip", nil)
+	tripReq.Header.Set("Authorization", "Bearer "+bearer)
+	tripRec := httptest.NewRecorder()
+	router.ServeHTTP(tripRec, tripReq)
+	if tripRec.Code != http.StatusOK {
+		t.Fatalf("Bearer GET /trip failed: %d %s", tripRec.Code, tripRec.Body.String())
+	}
+
+	// Minimal 1x1 PNG upload via Bearer
+	pngBytes := []byte{
+		0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+		0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+		0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+		0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+		0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41,
+		0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00,
+		0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00,
+		0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
+		0x42, 0x60, 0x82,
+	}
+	var mpBuf bytes.Buffer
+	boundary := "spotwayclie2e"
+	mpBuf.WriteString("--" + boundary + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"dot.png\"\r\nContent-Type: image/png\r\n\r\n")
+	mpBuf.Write(pngBytes)
+	mpBuf.WriteString("\r\n--" + boundary + "--\r\n")
+	upReq := httptest.NewRequest(http.MethodPost, "/api/v1/media", &mpBuf)
+	upReq.Header.Set("Content-Type", "multipart/form-data; boundary="+boundary)
+	upReq.Header.Set("Authorization", "Bearer "+bearer)
+	upRec := httptest.NewRecorder()
+	router.ServeHTTP(upRec, upReq)
+	if upRec.Code != http.StatusCreated {
+		t.Fatalf("Bearer POST /media failed: %d %s", upRec.Code, upRec.Body.String())
+	}
+	var upEnv struct {
+		Data struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(upRec.Body.Bytes(), &upEnv)
+
+	medGetReq := httptest.NewRequest(http.MethodGet, "/api/v1/media/"+upEnv.Data.ID, nil)
+	medGetReq.Header.Set("Authorization", "Bearer "+bearer)
+	medGetRec := httptest.NewRecorder()
+	router.ServeHTTP(medGetRec, medGetReq)
+	if medGetRec.Code != http.StatusFound || !strings.Contains(medGetRec.Header().Get("Location"), "X-Amz-Signature") {
+		t.Fatalf("Bearer GET /media/{id} expected 302 presigned URL, got %d loc=%q", medGetRec.Code, medGetRec.Header().Get("Location"))
+	}
+
+	// 6. GET /sessions, DELETE /sessions/{id} + idempotent repeat revoke, then 401/20001
+	sessReq := httptest.NewRequest(http.MethodGet, "/api/v1/auth/cli/sessions", nil)
+	sessReq.Header.Set("Authorization", "Bearer "+bearer)
+	sessRec := httptest.NewRecorder()
+	router.ServeHTTP(sessRec, sessReq)
+	if sessRec.Code != http.StatusOK || !strings.Contains(sessRec.Body.String(), `"is_current":true`) {
+		t.Fatalf("Bearer GET /sessions failed: %d %s", sessRec.Code, sessRec.Body.String())
+	}
+
+	delReq := httptest.NewRequest(http.MethodDelete, "/api/v1/auth/cli/sessions/"+sessionID, nil)
+	delReq.Header.Set("Authorization", "Bearer "+bearer)
+	delRec := httptest.NewRecorder()
+	router.ServeHTTP(delRec, delReq)
+	if delRec.Code != http.StatusOK || !strings.Contains(delRec.Body.String(), `"revoked":true`) {
+		t.Fatalf("DELETE /sessions failed: %d %s", delRec.Code, delRec.Body.String())
+	}
+
+	// Repeat revoke via browser cookie is idempotent 200
+	delAgainReq := httptest.NewRequest(http.MethodDelete, "/api/v1/auth/cli/sessions/"+sessionID, nil)
+	delAgainReq.AddCookie(sessionCookie)
+	delAgainRec := httptest.NewRecorder()
+	router.ServeHTTP(delAgainRec, delAgainReq)
+	if delAgainRec.Code != http.StatusOK {
+		t.Fatalf("idempotent repeat DELETE /sessions failed: %d %s", delAgainRec.Code, delAgainRec.Body.String())
+	}
+
+	// Revoked Bearer token immediately returns 401/20001
+	afterReq := httptest.NewRequest(http.MethodGet, "/api/v1/trip", nil)
+	afterReq.Header.Set("Authorization", "Bearer "+bearer)
+	afterRec := httptest.NewRecorder()
+	router.ServeHTTP(afterRec, afterReq)
+	var afterEnv apiResponse
+	_ = json.Unmarshal(afterRec.Body.Bytes(), &afterEnv)
+	if afterRec.Code != http.StatusUnauthorized || afterEnv.Code != CodeUnauthorized {
+		t.Fatalf("revoked Bearer expected 401/20001, got %d/%d", afterRec.Code, afterEnv.Code)
+	}
+
+	// 7. Cleanup methods execute cleanly with zero errors
+	if _, err := cliAuthSvc.PurgeCLIAuthRequestsBatch(ctx, 1000); err != nil {
+		t.Fatalf("PurgeCLIAuthRequestsBatch failed: %v", err)
+	}
+	if _, err := cliAuthSvc.PurgeExpiredCLITokensBatch(ctx, 1000); err != nil {
+		t.Fatalf("PurgeExpiredCLITokensBatch failed: %v", err)
+	}
+}

@@ -225,4 +225,52 @@ describe("verifyPresignedS3Request", () => {
       globalThis.fetch = originalFetch;
     }
   });
+
+  it("overwrites forged X-Edge-Client-IP with CF-Connecting-IP and preserves Authorization on /api/* proxy", async () => {
+    const originalFetch = globalThis.fetch;
+    const capturedRequests = [];
+    globalThis.fetch = async (req) => {
+      capturedRequests.push(req);
+      return new Response(JSON.stringify({ code: 0, msg: "", data: {} }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+
+    try {
+      const incoming = new Request("https://spotway.app/api/v1/auth/cli/sessions", {
+        method: "GET",
+        headers: {
+          "x-edge-client-ip": "198.51.100.99",
+          "cf-connecting-ip": "203.0.113.42",
+          authorization: "Bearer spw_testtokenvalue",
+        },
+      });
+      const resp = await worker.fetch(incoming, {
+        API_ORIGIN: "https://spotway-api-x8k2.fly.dev",
+        EDGE_SHARED_SECRET: "real-edge-secret-token",
+      });
+
+      assert.equal(resp.status, 200);
+      assert.equal(capturedRequests.length, 1);
+      assert.equal(capturedRequests[0].headers.get("x-edge-client-ip"), "203.0.113.42");
+      assert.equal(capturedRequests[0].headers.get("authorization"), "Bearer spw_testtokenvalue");
+
+      const withoutCfIp = new Request("https://spotway.app/api/v1/auth/cli/sessions", {
+        method: "GET",
+        headers: {
+          "x-edge-client-ip": "198.51.100.99",
+        },
+      });
+      await worker.fetch(withoutCfIp, {
+        API_ORIGIN: "https://spotway-api-x8k2.fly.dev",
+        EDGE_SHARED_SECRET: "real-edge-secret-token",
+      });
+
+      assert.equal(capturedRequests.length, 2);
+      assert.equal(capturedRequests[1].headers.get("x-edge-client-ip"), null);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
 });

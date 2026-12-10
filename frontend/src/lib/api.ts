@@ -25,6 +25,9 @@ export const API_ERROR_CODES = {
   INVITE_CODE_INVALID: 20006,
   INVITE_CODE_UNAVAILABLE: 20007,
   OAUTH_PROVIDER_UNAVAILABLE: 20008,
+  CLI_AUTH_REQUEST_EXPIRED: 20009,
+  CLI_AUTH_REQUEST_ALREADY_HANDLED: 20010,
+  CLI_AUTH_GRANT_INVALID: 20011,
   NOT_FOUND: 30001,
   VERSION_CONFLICT: 30002,
   CATEGORY_IMMUTABLE: 30003,
@@ -85,6 +88,24 @@ export class ApiError extends Error {
   isPlaceUpstreamDown(): boolean {
     return this.code === API_ERROR_CODES.PLACE_UPSTREAM_DOWN;
   }
+
+  isNotFound(): boolean {
+    return this.code === API_ERROR_CODES.NOT_FOUND || this.httpStatus === 404;
+  }
+
+  isCliAuthExpired(): boolean {
+    return (
+      this.code === API_ERROR_CODES.CLI_AUTH_REQUEST_EXPIRED ||
+      this.httpStatus === 410
+    );
+  }
+
+  isCliAuthAlreadyHandled(): boolean {
+    return (
+      this.code === API_ERROR_CODES.CLI_AUTH_REQUEST_ALREADY_HANDLED ||
+      this.httpStatus === 409
+    );
+  }
 }
 
 export type AccessStatus = "waitlisted" | "active";
@@ -100,6 +121,24 @@ export interface AuthUserDTO {
 
 export interface RedeemInviteResponseDTO {
   access_status: "active";
+}
+
+export type CliAuthRequestStatus = "pending" | "expired" | "used";
+
+export interface CliAuthRequestDTO {
+  status: CliAuthRequestStatus;
+  user_code?: string;
+  device_name?: string;
+  callback_host?: string;
+  expires_in_seconds?: number;
+}
+
+export interface ApproveCliAuthResponseDTO {
+  redirect_url: string;
+}
+
+export interface DenyCliAuthResponseDTO {
+  status: "denied";
 }
 
 export interface TripDTO {
@@ -397,6 +436,24 @@ export const spotwayApi = {
       method: "POST",
       body: JSON.stringify({ code }),
     }),
+
+  // CLI Authorization
+  getCliAuthRequest: (requestId: string) =>
+    request<CliAuthRequestDTO>(
+      `/api/v1/auth/cli/requests/${encodeURIComponent(requestId)}`,
+    ),
+
+  approveCliAuthRequest: (requestId: string) =>
+    request<ApproveCliAuthResponseDTO>(
+      `/api/v1/auth/cli/requests/${encodeURIComponent(requestId)}/approve`,
+      { method: "POST" },
+    ),
+
+  denyCliAuthRequest: (requestId: string) =>
+    request<DenyCliAuthResponseDTO>(
+      `/api/v1/auth/cli/requests/${encodeURIComponent(requestId)}/deny`,
+      { method: "POST" },
+    ),
 
   // Trip & Days
   getTrip: () => request<TripAggregateDTO>("/api/v1/trip"),
