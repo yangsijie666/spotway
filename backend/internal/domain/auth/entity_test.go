@@ -311,3 +311,26 @@ func TestInviteCode_StatusAtAndValidateRedeemableAt(t *testing.T) {
 		t.Fatalf("expected ErrInviteCodeInvalid for usedCount > maxUses, got %v", err)
 	}
 }
+
+func TestOAuthProvider_SupportAndErrors(t *testing.T) {
+	if ProviderGitHub != "github" {
+		t.Fatalf("expected ProviderGitHub to be 'github', got %q", ProviderGitHub)
+	}
+	if ProviderGitee != "gitee" {
+		t.Fatalf("expected ProviderGitee to be 'gitee', got %q", ProviderGitee)
+	}
+	if !IsSupportedOAuthProvider(ProviderGitHub) {
+		t.Fatalf("expected github to be supported")
+	}
+	if !IsSupportedOAuthProvider(ProviderGitee) {
+		t.Fatalf("expected gitee to be supported")
+	}
+	for _, unsupported := range []string{"", "google", "GITHUB", " gitee ", "wechat"} {
+		if IsSupportedOAuthProvider(unsupported) {
+			t.Fatalf("expected %q not to be supported", unsupported)
+		}
+	}
+	if ErrOAuthProviderNotConfigured == nil || ErrOAuthProviderNotConfigured.Error() != "oauth provider is not configured" {
+		t.Fatalf("unexpected ErrOAuthProviderNotConfigured: %v", ErrOAuthProviderNotConfigured)
+	}
+}

@@ -479,3 +479,193 @@ func TestInviteAdminService_CreateRetryBoundsListAndRevoke(t *testing.T) {
 		t.Fatalf("RevokeInviteCode failed: rev=%v err=%v", rev, err)
 	}
 }
+
+type fakeProviderWithBase struct {
+	authBase string
+	profile  domain.OAuthIdentityProfile
+	err      error
+}
+
+func (f *fakeProviderWithBase) AuthorizeURL(state, redirectURI string) string {
+	return f.authBase + "?state=" + state + "&redirect_uri=" + redirectURI
+}
+
+func (f *fakeProviderWithBase) ExchangeCode(_ context.Context, code, _ string) (string, error) {
+	if code == "" {
+		return "", errors.New("missing code")
+	}
+	return "tok_" + code, nil
+}
+
+func (f *fakeProviderWithBase) FetchUserProfile(_ context.Context, _ string) (domain.OAuthIdentityProfile, error) {
+	if f.err != nil {
+		return domain.OAuthIdentityProfile{}, f.err
+	}
+	return f.profile, nil
+}
+
+func TestAuthService_StartOAuthLogin_MultiProviderAndUnconfigured(t *testing.T) {
+	ghEmail, _ := domain.NewEmail("linyu@spotway.app")
+	giteeEmail, _ := domain.NewEmail("linyu@spotway.app")
+
+	svc := NewServiceWithProviders(newMemAuthRepo(), map[string]domain.OAuthProviderClient{
+		domain.ProviderGitHub: &fakeProviderWithBase{
+			authBase: "https://github.com/login/oauth/authorize",
+			profile:  domain.OAuthIdentityProfile{Provider: domain.ProviderGitHub, ProviderUserID: "1", VerifiedEmail: ghEmail},
+		},
+		domain.ProviderGitee: &fakeProviderWithBase{
+			authBase: "https://gitee.com/oauth/authorize",
+			profile:  domain.OAuthIdentityProfile{Provider: domain.ProviderGitee, ProviderUserID: "2", VerifiedEmail: giteeEmail},
+		},
+	}, Config{
+		AppBaseURL:       "http://localhost:8080",
+		FrontendBaseURL:  "http://localhost:3000",
+		OAuthStateSecret: "super-secret-32-bytes-hmac-key!!",
+	})
+
+	ghStart, err := svc.StartGitHubLogin("/")
+	if err != nil {
+		t.Fatalf("StartGitHubLogin failed: %v", err)
+	}
+	if ghStart.CallbackPath != "/api/v1/auth/github/callback" {
+		t.Fatalf("expected github callback path, got %q", ghStart.CallbackPath)
+	}
+	if !strings.Contains(ghStart.AuthorizeURL, "redirect_uri=http://localhost:8080/api/v1/auth/github/callback") {
+		t.Fatalf("unexpected github authorize URL: %s", ghStart.AuthorizeURL)
+	}
+
+	giteeStart, err := svc.StartGiteeLogin("/plan")
+	if err != nil {
+		t.Fatalf("StartGiteeLogin failed: %v", err)
+	}
+	if giteeStart.CallbackPath != "/api/v1/auth/gitee/callback" {
+		t.Fatalf("expected gitee callback path, got %q", giteeStart.CallbackPath)
+	}
+	if !strings.Contains(giteeStart.AuthorizeURL, "https://gitee.com/oauth/authorize") ||
+		!strings.Contains(giteeStart.AuthorizeURL, "redirect_uri=http://localhost:8080/api/v1/auth/gitee/callback") {
+		t.Fatalf("unexpected gitee authorize URL: %s", giteeStart.AuthorizeURL)
+	}
+
+	// Unconfigured provider must fail with ErrOAuthProviderNotConfigured
+	ghOnlySvc := NewServiceWithProviders(newMemAuthRepo(), map[string]domain.OAuthProviderClient{
+		domain.ProviderGitHub: &fakeProviderWithBase{authBase: "https://github.com/login/oauth/authorize"},
+	}, Config{
+		AppBaseURL:       "http://localhost:8080",
+		FrontendBaseURL:  "http://localhost:3000",
+		OAuthStateSecret: "super-secret-32-bytes-hmac-key!!",
+	})
+	if _, err := ghOnlySvc.StartOAuthLogin(domain.ProviderGitee, "/"); !errors.Is(err, domain.ErrOAuthProviderNotConfigured) {
+		t.Fatalf("expected ErrOAuthProviderNotConfigured for unconfigured gitee, got %v", err)
+	}
+	if _, err := ghOnlySvc.StartOAuthLogin("unknown", "/"); !errors.Is(err, domain.ErrOAuthProviderNotConfigured) {
+		t.Fatalf("expected ErrOAuthProviderNotConfigured for unknown provider, got %v", err)
+	}
+}
+
+func TestAuthService_CompleteOAuthCallback_DualProvidersMixUpDefenseAndUnconfigured(t *testing.T) {
+	now := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
+	email, _ := domain.NewEmail("linyu@spotway.app")
+	repo := newMemAuthRepo()
+
+	svc := NewServiceWithProviders(repo, map[string]domain.OAuthProviderClient{
+		domain.ProviderGitHub: &fakeProviderWithBase{
+			authBase: "https://github.com/login/oauth/authorize",
+			profile: domain.OAuthIdentityProfile{
+				Provider:       domain.ProviderGitHub,
+				ProviderUserID: "gh-101",
+				ProviderLogin:  "linyu-gh",
+				DisplayName:    "林屿",
+				VerifiedEmail:  email,
+				AvatarURL:      "https://avatars.example/gh.png",
+			},
+		},
+		domain.ProviderGitee: &fakeProviderWithBase{
+			authBase: "https://gitee.com/oauth/authorize",
+			profile: domain.OAuthIdentityProfile{
+				Provider:       domain.ProviderGitee,
+				ProviderUserID: "gitee-202",
+				ProviderLogin:  "linyu-gitee",
+				DisplayName:    "林屿 Gitee",
+				VerifiedEmail:  email,
+				AvatarURL:      "",
+			},
+		},
+	}, Config{
+		AppBaseURL:       "http://localhost:8080",
+		FrontendBaseURL:  "http://localhost:3000",
+		OAuthStateSecret: "super-secret-32-bytes-hmac-key!!",
+	})
+	svc.now = func() time.Time { return now }
+
+	ghStart, err := svc.StartGitHubLogin("/")
+	if err != nil {
+		t.Fatalf("StartGitHubLogin: %v", err)
+	}
+	giteeStart, err := svc.StartGiteeLogin("/schedule")
+	if err != nil {
+		t.Fatalf("StartGiteeLogin: %v", err)
+	}
+
+	// Cross-provider Mix-Up: GitHub state submitted to Gitee callback must fail
+	if _, err := svc.CompleteGiteeCallback(context.Background(), "code1", ghStart.Nonce, ghStart.StateCookieValue); !errors.Is(err, domain.ErrInvalidOAuthState) {
+		t.Fatalf("expected ErrInvalidOAuthState when replaying github state to gitee callback, got %v", err)
+	}
+	// Reverse Mix-Up: Gitee state submitted to GitHub callback must fail
+	if _, err := svc.CompleteGitHubCallback(context.Background(), "code2", giteeStart.Nonce, giteeStart.StateCookieValue); !errors.Is(err, domain.ErrInvalidOAuthState) {
+		t.Fatalf("expected ErrInvalidOAuthState when replaying gitee state to github callback, got %v", err)
+	}
+
+	// Valid GitHub callback succeeds
+	ghRes, err := svc.CompleteGitHubCallback(context.Background(), "code1", ghStart.Nonce, ghStart.StateCookieValue)
+	if err != nil {
+		t.Fatalf("CompleteGitHubCallback failed: %v", err)
+	}
+	if ghRes.SessionToken == "" || ghRes.User.Email != "linyu@spotway.app" || ghRes.RedirectURL != "http://localhost:3000/" {
+		t.Fatalf("unexpected github callback result: %+v", ghRes)
+	}
+
+	// Valid Gitee callback succeeds and preserves sanitized redirect path
+	giteeRes, err := svc.CompleteGiteeCallback(context.Background(), "code2", giteeStart.Nonce, giteeStart.StateCookieValue)
+	if err != nil {
+		t.Fatalf("CompleteGiteeCallback failed: %v", err)
+	}
+	if giteeRes.SessionToken == "" || giteeRes.User.ID != ghRes.User.ID || giteeRes.RedirectURL != "http://localhost:3000/schedule" {
+		t.Fatalf("unexpected gitee callback result: %+v", giteeRes)
+	}
+
+	// Unconfigured provider on CompleteOAuthCallback returns ErrOAuthProviderNotConfigured
+	ghOnlySvc := NewServiceWithProviders(repo, map[string]domain.OAuthProviderClient{
+		domain.ProviderGitHub: &fakeProviderWithBase{authBase: "https://github.com/login/oauth/authorize"},
+	}, Config{
+		AppBaseURL:       "http://localhost:8080",
+		FrontendBaseURL:  "http://localhost:3000",
+		OAuthStateSecret: "super-secret-32-bytes-hmac-key!!",
+	})
+	if _, err := ghOnlySvc.CompleteOAuthCallback(context.Background(), domain.ProviderGitee, "code", giteeStart.Nonce, giteeStart.StateCookieValue); !errors.Is(err, domain.ErrOAuthProviderNotConfigured) {
+		t.Fatalf("expected ErrOAuthProviderNotConfigured for unconfigured gitee callback, got %v", err)
+	}
+
+	// Profile provider mismatch returns ErrInvalidOAuthState
+	mismatchSvc := NewServiceWithProviders(repo, map[string]domain.OAuthProviderClient{
+		domain.ProviderGitee: &fakeProviderWithBase{
+			authBase: "https://gitee.com/oauth/authorize",
+			profile: domain.OAuthIdentityProfile{
+				Provider:       domain.ProviderGitHub, // mismatched!
+				ProviderUserID: "999",
+				VerifiedEmail:  email,
+			},
+		},
+	}, Config{
+		AppBaseURL:       "http://localhost:8080",
+		FrontendBaseURL:  "http://localhost:3000",
+		OAuthStateSecret: "super-secret-32-bytes-hmac-key!!",
+	})
+	mismatchSvc.now = func() time.Time { return now }
+	mStart, err := mismatchSvc.StartGiteeLogin("/")
+	if err != nil {
+		t.Fatalf("StartGiteeLogin mismatch setup: %v", err)
+	}
+	if _, err := mismatchSvc.CompleteGiteeCallback(context.Background(), "code", mStart.Nonce, mStart.StateCookieValue); !errors.Is(err, domain.ErrInvalidOAuthState) {
+		t.Fatalf("expected ErrInvalidOAuthState for profile.Provider mismatch, got %v", err)
+	}
+}

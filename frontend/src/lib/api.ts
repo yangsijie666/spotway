@@ -24,6 +24,7 @@ export const API_ERROR_CODES = {
   INVITE_REQUIRED: 20005,
   INVITE_CODE_INVALID: 20006,
   INVITE_CODE_UNAVAILABLE: 20007,
+  OAUTH_PROVIDER_UNAVAILABLE: 20008,
   NOT_FOUND: 30001,
   VERSION_CONFLICT: 30002,
   CATEGORY_IMMUTABLE: 30003,
@@ -87,6 +88,7 @@ export class ApiError extends Error {
 }
 
 export type AccessStatus = "waitlisted" | "active";
+export type OAuthProvider = "github" | "gitee";
 
 export interface AuthUserDTO {
   id: string;
@@ -367,8 +369,14 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const spotwayApi = {
+  getOAuthLoginUrl: (provider: OAuthProvider, redirectPath = "/"): string =>
+    `${API_BASE_URL}/api/v1/auth/${provider}/login?redirect=${encodeURIComponent(redirectPath)}`,
+
   getGitHubLoginUrl: (redirectPath = "/"): string =>
-    `${API_BASE_URL}/api/v1/auth/github/login?redirect=${encodeURIComponent(redirectPath)}`,
+    spotwayApi.getOAuthLoginUrl("github", redirectPath),
+
+  getGiteeLoginUrl: (redirectPath = "/"): string =>
+    spotwayApi.getOAuthLoginUrl("gitee", redirectPath),
 
   getMediaFallbackUrl: (mediaId: string): string =>
     `${API_BASE_URL}/api/v1/media/${encodeURIComponent(mediaId)}`,

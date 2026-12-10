@@ -22,6 +22,7 @@ import (
 	domainAuth "github.com/yangsijie666/spotway/backend/internal/domain/auth"
 	domainPlace "github.com/yangsijie666/spotway/backend/internal/domain/place"
 	infrafx "github.com/yangsijie666/spotway/backend/internal/infrastructure/fx"
+	"github.com/yangsijie666/spotway/backend/internal/infrastructure/oauth"
 	"github.com/yangsijie666/spotway/backend/internal/infrastructure/persistence/postgres"
 	infraplace "github.com/yangsijie666/spotway/backend/internal/infrastructure/place"
 	"github.com/yangsijie666/spotway/backend/internal/infrastructure/storage"
@@ -547,5 +548,253 @@ func TestWaitlistRedeemAndTripAccessE2E(t *testing.T) {
 	days := env["data"].(map[string]any)["days"].([]any)
 	if len(days) != 1 {
 		t.Fatalf("expected default Day 1 trip immediately available, got %d days", len(days))
+	}
+}
+
+func TestGiteeOAuthAndCrossProviderAccountLinkE2E(t *testing.T) {
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		dsn = "postgres://spotway:spotway_dev@localhost:6432/spotway?sslmode=disable"
+	}
+	ctx := context.Background()
+	pool, err := postgres.NewPool(ctx, dsn, 10)
+	if err != nil {
+		t.Skipf("postgres/pgbouncer unavailable at %s: %v", dsn, err)
+	}
+	t.Cleanup(pool.Close)
+
+	uniq := uuid.NewString()[:8]
+	upperUniq := strings.ToUpper(uniq)
+	sharedEmail, _ := domainAuth.NewEmail("cross-e2e-" + uniq + "@spotway.app")
+	newGiteeEmail, _ := domainAuth.NewEmail("gitee-only-" + uniq + "@spotway.app")
+
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `DELETE FROM users WHERE email = ANY($1)`, []string{
+			sharedEmail.String(),
+			newGiteeEmail.String(),
+		})
+	})
+
+	// Real GiteeClient backed by an offline httptest Gitee OAuth + OpenAPI v5 server
+	giteeUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/oauth/token":
+			_ = r.ParseForm()
+			code := r.PostForm.Get("code")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token": "gitee_tok_" + code,
+				"token_type":   "bearer",
+			})
+		case "/api/v5/user":
+			switch r.Header.Get("Authorization") {
+			case "Bearer gitee_tok_linked_user":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"id":         700001,
+					"login":      "linked-gitee-" + uniq,
+					"name":       "林屿 Gitee",
+					"avatar_url": "https://gitee.com/assets/no_portrait.png",
+				})
+			case "Bearer gitee_tok_fresh_user":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"id":         700002,
+					"login":      "fresh-gitee-" + uniq,
+					"name":       "新旅人",
+					"avatar_url": "https://foruda.gitee.com/avatar/fresh.png",
+				})
+			default:
+				w.WriteHeader(http.StatusUnauthorized)
+			}
+		case "/api/v5/emails":
+			switch r.Header.Get("Authorization") {
+			case "Bearer gitee_tok_linked_user":
+				_ = json.NewEncoder(w).Encode([]map[string]any{
+					{"email": "700001+linked@user.noreply.gitee.com", "state": "confirmed", "scope": []string{"committed"}},
+					{"email": sharedEmail.String(), "state": "confirmed", "scope": []string{"primary", "committed"}},
+				})
+			case "Bearer gitee_tok_fresh_user":
+				_ = json.NewEncoder(w).Encode([]map[string]any{
+					{"email": newGiteeEmail.String(), "state": "confirmed", "scope": "primary"},
+				})
+			default:
+				w.WriteHeader(http.StatusUnauthorized)
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer giteeUpstream.Close()
+
+	ghRealAvatar := "https://avatars.githubusercontent.com/u/700001?v=4"
+	ghProvider := &stubNamedOAuthProvider{
+		authBase: "https://github.com/login/oauth/authorize",
+		profile: domainAuth.OAuthIdentityProfile{
+			Provider:       domainAuth.ProviderGitHub,
+			ProviderUserID: "gh-cross-" + uniq,
+			ProviderLogin:  "linyu-gh-" + uniq,
+			DisplayName:    "林屿",
+			VerifiedEmail:  sharedEmail,
+			AvatarURL:      ghRealAvatar,
+		},
+	}
+	giteeClient := oauth.NewGiteeClientWithBaseURLs("gitee_cid", "gitee_sec", giteeUpstream.URL, giteeUpstream.URL+"/api/v5", giteeUpstream.Client())
+
+	authRepo := postgres.NewAuthRepository(pool)
+	inviteAdminRepo := postgres.NewInviteAdminRepository(pool)
+	tripRepo := postgres.NewTripRepository(pool)
+	mediaRepo := postgres.NewMediaRepository(pool)
+	tz, err := infraplace.NewTZFResolver()
+	if err != nil {
+		t.Fatalf("NewTZFResolver: %v", err)
+	}
+
+	authSvc := appauth.NewServiceWithProviders(authRepo, map[string]domainAuth.OAuthProviderClient{
+		domainAuth.ProviderGitHub: ghProvider,
+		domainAuth.ProviderGitee:  giteeClient,
+	}, appauth.Config{
+		AppBaseURL:       "http://localhost:8080",
+		FrontendBaseURL:  "http://localhost:3000",
+		OAuthStateSecret: "gitee-e2e-oauth-state-secret-32b",
+	})
+	tripSvc := apptrip.NewService(tripRepo, mediaRepo, nil, tz)
+	router := NewRouter(RouterDeps{
+		Health:        NewHealthHandler(pool),
+		Auth:          NewAuthHandler(authSvc, false),
+		Trip:          NewTripHandler(tripSvc),
+		AllowedOrigin: "http://localhost:3000",
+	})
+
+	startLogin := func(provider string) (string, *http.Cookie) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/auth/"+provider+"/login?redirect=/", nil))
+		if rec.Code != http.StatusFound {
+			t.Fatalf("%s login failed: %d %s", provider, rec.Code, rec.Body.String())
+		}
+		loc, _ := url.Parse(rec.Header().Get("Location"))
+		for _, c := range rec.Result().Cookies() {
+			if c.Name == OAuthStateCookieName {
+				return loc.Query().Get("state"), c
+			}
+		}
+		t.Fatalf("missing state cookie for %s", provider)
+		return "", nil
+	}
+
+	completeLogin := func(provider, code, state string, stateCookie *http.Cookie) *http.Cookie {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/auth/"+provider+"/callback?code="+url.QueryEscape(code)+"&state="+url.QueryEscape(state), nil)
+		req.AddCookie(stateCookie)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusFound || rec.Header().Get("Location") != "http://localhost:3000/" {
+			t.Fatalf("%s callback failed: %d loc=%q", provider, rec.Code, rec.Header().Get("Location"))
+		}
+		for _, c := range rec.Result().Cookies() {
+			if c.Name == SessionCookieName {
+				return c
+			}
+		}
+		t.Fatalf("missing session cookie for %s", provider)
+		return nil
+	}
+
+	call := func(cookie *http.Cookie, method, path string, body any) (*httptest.ResponseRecorder, map[string]any) {
+		var buf bytes.Buffer
+		if body != nil {
+			_ = json.NewEncoder(&buf).Encode(body)
+		}
+		req := httptest.NewRequest(method, path, &buf)
+		req.Header.Set("Content-Type", "application/json")
+		if cookie != nil {
+			req.AddCookie(cookie)
+		}
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		var env map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &env)
+		return rec, env
+	}
+
+	// 1. User A logs in via GitHub, redeems invite, customizes trip title
+	ghState, ghStateCookie := startLogin(domainAuth.ProviderGitHub)
+	ghSess := completeLogin(domainAuth.ProviderGitHub, "gh_code", ghState, ghStateCookie)
+
+	rec, env := call(ghSess, http.MethodGet, "/api/v1/auth/me", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("github /auth/me failed: %d %v", rec.Code, env)
+	}
+	userAID := env["data"].(map[string]any)["id"].(string)
+
+	invCode, _ := domainAuth.NewInviteCode("SPOT-GTE-"+upperUniq, 2, nil, "gitee e2e", time.Now().UTC())
+	if err := inviteAdminRepo.CreateInviteCodes(ctx, []*domainAuth.InviteCode{invCode}); err != nil {
+		t.Fatalf("CreateInviteCodes: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `DELETE FROM invite_redemptions WHERE invite_code_id = $1`, invCode.ID())
+		_, _ = pool.Exec(context.Background(), `DELETE FROM invite_codes WHERE id = $1`, invCode.ID())
+	})
+
+	rec, env = call(ghSess, http.MethodPost, "/api/v1/auth/invite/redeem", map[string]any{"code": invCode.Code()})
+	if rec.Code != http.StatusOK || env["data"].(map[string]any)["access_status"] != "active" {
+		t.Fatalf("redeem invite failed: %d %v", rec.Code, env)
+	}
+	rec, env = call(ghSess, http.MethodPatch, "/api/v1/trip", map[string]any{"version": 1, "title": "京都秋游"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PATCH /trip title failed: %d %v", rec.Code, env)
+	}
+
+	// 2. Parallel dual-tab state isolation + cross-provider Mix-Up blocked
+	ghTabState, ghTabCookie := startLogin(domainAuth.ProviderGitHub)
+	giteeTabState, giteeTabCookie := startLogin(domainAuth.ProviderGitee)
+	if ghTabCookie.Path != "/api/v1/auth/github/callback" || giteeTabCookie.Path != "/api/v1/auth/gitee/callback" {
+		t.Fatalf("expected isolated cookie paths, got gh=%q gitee=%q", ghTabCookie.Path, giteeTabCookie.Path)
+	}
+	mixReq := httptest.NewRequest(http.MethodGet, "/api/v1/auth/gitee/callback?code=linked_user&state="+url.QueryEscape(ghTabState), nil)
+	mixReq.AddCookie(ghTabCookie)
+	mixRec := httptest.NewRecorder()
+	router.ServeHTTP(mixRec, mixReq)
+	if mixRec.Code != http.StatusFound || mixRec.Header().Get("Location") != "http://localhost:3000/?error=oauth_state_invalid" {
+		t.Fatalf("expected cross-provider mix-up redirect oauth_state_invalid, got %d %q", mixRec.Code, mixRec.Header().Get("Location"))
+	}
+
+	// 3. User A logs in via Gitee (same confirmed email, default no_portrait.png normalized to "") -> stays active, same user_id, keeps GitHub avatar & trip
+	giteeSessA := completeLogin(domainAuth.ProviderGitee, "linked_user", giteeTabState, giteeTabCookie)
+	rec, env = call(giteeSessA, http.MethodGet, "/api/v1/auth/me", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("gitee /auth/me failed: %d %v", rec.Code, env)
+	}
+	meA := env["data"].(map[string]any)
+	if meA["id"] != userAID {
+		t.Fatalf("expected cross-provider email merge to reuse user_id %s, got %v", userAID, meA["id"])
+	}
+	if meA["access_status"] != "active" {
+		t.Fatalf("expected merged gitee user to remain active, got %v", meA["access_status"])
+	}
+	if meA["avatar_url"] != ghRealAvatar {
+		t.Fatalf("expected original github avatar %q preserved against no_portrait.png, got %v", ghRealAvatar, meA["avatar_url"])
+	}
+	rec, env = call(giteeSessA, http.MethodGet, "/api/v1/trip", nil)
+	if rec.Code != http.StatusOK || env["data"].(map[string]any)["trip"].(map[string]any)["title"] != "京都秋游" {
+		t.Fatalf("expected existing trip preserved for linked gitee session, got %d %v", rec.Code, env)
+	}
+
+	// 4. Brand-new email via Gitee -> waitlisted (403 on /trip), then redeem invite unlocks 1-day default trip
+	freshState, freshCookie := startLogin(domainAuth.ProviderGitee)
+	giteeSessB := completeLogin(domainAuth.ProviderGitee, "fresh_user", freshState, freshCookie)
+	rec, env = call(giteeSessB, http.MethodGet, "/api/v1/auth/me", nil)
+	if rec.Code != http.StatusOK || env["data"].(map[string]any)["access_status"] != "waitlisted" {
+		t.Fatalf("expected new gitee user waitlisted, got %d %v", rec.Code, env)
+	}
+	rec, env = call(giteeSessB, http.MethodGet, "/api/v1/trip", nil)
+	if rec.Code != http.StatusForbidden || int(env["code"].(float64)) != CodeInviteRequired {
+		t.Fatalf("expected 403/20005 for waitlisted gitee user, got %d %v", rec.Code, env)
+	}
+	rec, env = call(giteeSessB, http.MethodPost, "/api/v1/auth/invite/redeem", map[string]any{"code": invCode.Code()})
+	if rec.Code != http.StatusOK || env["data"].(map[string]any)["access_status"] != "active" {
+		t.Fatalf("redeem invite for gitee user B failed: %d %v", rec.Code, env)
+	}
+	rec, env = call(giteeSessB, http.MethodGet, "/api/v1/trip", nil)
+	if rec.Code != http.StatusOK || len(env["data"].(map[string]any)["days"].([]any)) != 1 {
+		t.Fatalf("expected 1 default trip day for new gitee user, got %d %v", rec.Code, env)
 	}
 }

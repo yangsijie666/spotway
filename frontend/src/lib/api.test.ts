@@ -199,4 +199,20 @@ describe("spotwayApi contract", () => {
     expect(init.credentials).toBe("include");
     expect(JSON.parse(init.body as string)).toEqual({ code: "SPOT-2026-BETA" });
   });
+
+  it("exposes OAUTH_PROVIDER_UNAVAILABLE (20008) and builds GitHub & Gitee OAuth login URLs", () => {
+    expect(API_ERROR_CODES.OAUTH_PROVIDER_UNAVAILABLE).toBe(20008);
+    expect(spotwayApi.getOAuthLoginUrl("github", "/")).toMatch(
+      /\/api\/v1\/auth\/github\/login\?redirect=%2F$/,
+    );
+    expect(spotwayApi.getOAuthLoginUrl("gitee", "/plan?tab=1")).toMatch(
+      /\/api\/v1\/auth\/gitee\/login\?redirect=%2Fplan%3Ftab%3D1$/,
+    );
+    expect(spotwayApi.getGiteeLoginUrl()).toMatch(
+      /\/api\/v1\/auth\/gitee\/login\?redirect=%2F$/,
+    );
+    expect(spotwayApi.getGitHubLoginUrl("/schedule")).toMatch(
+      /\/api\/v1\/auth\/github\/login\?redirect=%2Fschedule$/,
+    );
+  });
 });

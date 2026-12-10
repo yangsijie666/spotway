@@ -73,17 +73,46 @@ func (h *AuthHandler) RequireActiveUser(next http.Handler) http.Handler {
 }
 
 func (h *AuthHandler) GitHubLogin(w http.ResponseWriter, r *http.Request) {
+	h.oauthLogin(w, r, domain.ProviderGitHub)
+}
+
+func (h *AuthHandler) GitHubCallback(w http.ResponseWriter, r *http.Request) {
+	h.oauthCallback(w, r, domain.ProviderGitHub)
+}
+
+func (h *AuthHandler) GiteeLogin(w http.ResponseWriter, r *http.Request) {
+	h.oauthLogin(w, r, domain.ProviderGitee)
+}
+
+func (h *AuthHandler) GiteeCallback(w http.ResponseWriter, r *http.Request) {
+	h.oauthCallback(w, r, domain.ProviderGitee)
+}
+
+func oauthCallbackPath(provider string) string {
+	return "/api/v1/auth/" + provider + "/callback"
+}
+
+func (h *AuthHandler) oauthLogin(w http.ResponseWriter, r *http.Request, provider string) {
 	redirectPath := r.URL.Query().Get("redirect")
-	res, err := h.svc.StartGitHubLogin(redirectPath)
+	res, err := h.svc.StartOAuthLogin(provider, redirectPath)
 	if err != nil {
+		if errors.Is(err, domain.ErrOAuthProviderNotConfigured) {
+			slog.Warn("oauth provider is not configured", "provider", provider)
+			http.Redirect(w, r, h.svc.FrontendErrorRedirectURL("oauth_upstream_failed"), http.StatusFound)
+			return
+		}
 		writeDomainError(w, err)
 		return
 	}
 
+	cookiePath := res.CallbackPath
+	if cookiePath == "" {
+		cookiePath = oauthCallbackPath(provider)
+	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     OAuthStateCookieName,
 		Value:    res.StateCookieValue,
-		Path:     "/api/v1/auth/github/callback",
+		Path:     cookiePath,
 		MaxAge:   res.StateCookieMaxAge,
 		HttpOnly: true,
 		Secure:   h.cookieSecure,
@@ -92,12 +121,12 @@ func (h *AuthHandler) GitHubLogin(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, res.AuthorizeURL, http.StatusFound)
 }
 
-func (h *AuthHandler) GitHubCallback(w http.ResponseWriter, r *http.Request) {
+func (h *AuthHandler) oauthCallback(w http.ResponseWriter, r *http.Request, provider string) {
 	// Always clear the short-lived state cookie immediately upon callback
 	http.SetCookie(w, &http.Cookie{
 		Name:     OAuthStateCookieName,
 		Value:    "",
-		Path:     "/api/v1/auth/github/callback",
+		Path:     oauthCallbackPath(provider),
 		MaxAge:   -1,
 		HttpOnly: true,
 		Secure:   h.cookieSecure,
@@ -109,7 +138,7 @@ func (h *AuthHandler) GitHubCallback(w http.ResponseWriter, r *http.Request) {
 		if oauthErr == "access_denied" {
 			errKey = "oauth_denied"
 		}
-		slog.Warn("github oauth callback returned provider error", "oauth_error", oauthErr)
+		slog.Warn("oauth callback returned provider error", "provider", provider, "oauth_error", oauthErr)
 		http.Redirect(w, r, h.svc.FrontendErrorRedirectURL(errKey), http.StatusFound)
 		return
 	}
@@ -123,7 +152,7 @@ func (h *AuthHandler) GitHubCallback(w http.ResponseWriter, r *http.Request) {
 	code := r.URL.Query().Get("code")
 	queryState := r.URL.Query().Get("state")
 
-	res, err := h.svc.CompleteGitHubCallback(r.Context(), code, queryState, stateCookie.Value)
+	res, err := h.svc.CompleteOAuthCallback(r.Context(), provider, code, queryState, stateCookie.Value)
 	if err != nil {
 		errKey := "oauth_upstream_failed"
 		switch {
@@ -131,8 +160,10 @@ func (h *AuthHandler) GitHubCallback(w http.ResponseWriter, r *http.Request) {
 			errKey = "oauth_state_invalid"
 		case errors.Is(err, domain.ErrVerifiedEmailRequired):
 			errKey = "oauth_verified_email_required"
+		case errors.Is(err, domain.ErrOAuthProviderNotConfigured):
+			slog.Warn("oauth callback received for unconfigured provider", "provider", provider)
 		default:
-			slog.Error("github oauth callback failed", "error", err)
+			slog.Error("oauth callback failed", "provider", provider, "error", err)
 		}
 		http.Redirect(w, r, h.svc.FrontendErrorRedirectURL(errKey), http.StatusFound)
 		return

@@ -273,6 +273,7 @@ func TestResponse_InviteErrorCodesAndRequireSessionInfraFailure(t *testing.T) {
 
 	checkErr(domain.ErrInviteCodeInvalid, http.StatusBadRequest, CodeInviteCodeInvalid)
 	checkErr(domain.ErrInviteCodeUnavailable, http.StatusBadRequest, CodeInviteCodeUnavailable)
+	checkErr(domain.ErrOAuthProviderNotConfigured, http.StatusServiceUnavailable, CodeOAuthProviderUnavailable)
 	checkErr(domain.ErrUnauthorized, http.StatusUnauthorized, CodeUnauthorized)
 	checkErr(errors.New("pgbouncer timeout"), http.StatusInternalServerError, CodeInternalError)
 
@@ -520,5 +521,168 @@ func TestAuthHandler_RedeemInviteAndRateLimit(t *testing.T) {
 	rec, env = postRedeem(`{"code":"SPOT-2026-BETA"}`, true)
 	if rec.Code != http.StatusTooManyRequests || int(env["code"].(float64)) != CodeRateLimited {
 		t.Fatalf("expected 429/10002 on 11th redeem request, got %d %v", rec.Code, env)
+	}
+}
+
+type stubNamedOAuthProvider struct {
+	authBase string
+	profile  domain.OAuthIdentityProfile
+	err      error
+}
+
+func (s *stubNamedOAuthProvider) AuthorizeURL(state, redirectURI string) string {
+	return s.authBase + "?client_id=cid&state=" + url.QueryEscape(state) + "&redirect_uri=" + url.QueryEscape(redirectURI)
+}
+func (s *stubNamedOAuthProvider) ExchangeCode(_ context.Context, _, _ string) (string, error) {
+	return "tok_ok", nil
+}
+func (s *stubNamedOAuthProvider) FetchUserProfile(_ context.Context, _ string) (domain.OAuthIdentityProfile, error) {
+	if s.err != nil {
+		return domain.OAuthIdentityProfile{}, s.err
+	}
+	return s.profile, nil
+}
+
+func TestAuthHandler_GiteeRoutesCookiePathIsolationMixUpAndUnconfiguredRedirect(t *testing.T) {
+	email, _ := domain.NewEmail("linyu@spotway.app")
+	ghProvider := &stubNamedOAuthProvider{
+		authBase: "https://github.com/login/oauth/authorize",
+		profile: domain.OAuthIdentityProfile{
+			Provider:       domain.ProviderGitHub,
+			ProviderUserID: "gh-42",
+			ProviderLogin:  "linyu-gh",
+			DisplayName:    "林屿",
+			VerifiedEmail:  email,
+			AvatarURL:      "https://avatars.example/gh.png",
+		},
+	}
+	giteeProvider := &stubNamedOAuthProvider{
+		authBase: "https://gitee.com/oauth/authorize",
+		profile: domain.OAuthIdentityProfile{
+			Provider:       domain.ProviderGitee,
+			ProviderUserID: "gitee-99",
+			ProviderLogin:  "linyu-gitee",
+			DisplayName:    "林屿 Gitee",
+			VerifiedEmail:  email,
+			AvatarURL:      "",
+		},
+	}
+
+	repo := &inMemoryAuthRepo{users: map[uuid.UUID]*domain.User{}, sessions: map[string]*domain.Session{}}
+	svc := appauth.NewServiceWithProviders(repo, map[string]domain.OAuthProviderClient{
+		domain.ProviderGitHub: ghProvider,
+		domain.ProviderGitee:  giteeProvider,
+	}, appauth.Config{
+		AppBaseURL:       "http://localhost:8080",
+		FrontendBaseURL:  "http://localhost:3000",
+		OAuthStateSecret: "test-secret-32-bytes-hmac-key!!!",
+	})
+	router := NewRouter(RouterDeps{Auth: NewAuthHandler(svc, false)})
+
+	findCookie := func(cookies []*http.Cookie, name string) *http.Cookie {
+		for _, c := range cookies {
+			if c.Name == name {
+				return c
+			}
+		}
+		return nil
+	}
+
+	// 1. Parallel login start: GitHub and Gitee issue path-isolated state cookies
+	recGH := httptest.NewRecorder()
+	router.ServeHTTP(recGH, httptest.NewRequest(http.MethodGet, "/api/v1/auth/github/login?redirect=/", nil))
+	if recGH.Code != http.StatusFound {
+		t.Fatalf("expected 302 on github login, got %d", recGH.Code)
+	}
+	ghLoc, _ := url.Parse(recGH.Header().Get("Location"))
+	ghStateCookie := findCookie(recGH.Result().Cookies(), OAuthStateCookieName)
+	if ghStateCookie == nil || ghStateCookie.Path != "/api/v1/auth/github/callback" || !ghStateCookie.HttpOnly || ghStateCookie.MaxAge != 600 {
+		t.Fatalf("unexpected github state cookie: %+v", ghStateCookie)
+	}
+
+	recGitee := httptest.NewRecorder()
+	router.ServeHTTP(recGitee, httptest.NewRequest(http.MethodGet, "/api/v1/auth/gitee/login?redirect=/plan", nil))
+	if recGitee.Code != http.StatusFound {
+		t.Fatalf("expected 302 on gitee login, got %d body=%s", recGitee.Code, recGitee.Body.String())
+	}
+	giteeLoc, _ := url.Parse(recGitee.Header().Get("Location"))
+	if !strings.HasPrefix(giteeLoc.String(), "https://gitee.com/oauth/authorize?") {
+		t.Fatalf("expected redirect to gitee authorize, got %s", giteeLoc.String())
+	}
+	giteeStateCookie := findCookie(recGitee.Result().Cookies(), OAuthStateCookieName)
+	if giteeStateCookie == nil || giteeStateCookie.Path != "/api/v1/auth/gitee/callback" || !giteeStateCookie.HttpOnly || giteeStateCookie.MaxAge != 600 {
+		t.Fatalf("unexpected gitee state cookie: %+v", giteeStateCookie)
+	}
+
+	// 2. Cross-provider Mix-Up: submitting GitHub state cookie to Gitee callback -> 302 /?error=oauth_state_invalid, clears gitee cookie, no session
+	reqMixUp := httptest.NewRequest(http.MethodGet, "/api/v1/auth/gitee/callback?code=c1&state="+url.QueryEscape(ghLoc.Query().Get("state")), nil)
+	reqMixUp.AddCookie(ghStateCookie)
+	recMix := httptest.NewRecorder()
+	router.ServeHTTP(recMix, reqMixUp)
+	if recMix.Code != http.StatusFound || recMix.Header().Get("Location") != "http://localhost:3000/?error=oauth_state_invalid" {
+		t.Fatalf("expected 302 oauth_state_invalid on mix-up, got %d %q", recMix.Code, recMix.Header().Get("Location"))
+	}
+	clearedMix := findCookie(recMix.Result().Cookies(), OAuthStateCookieName)
+	if clearedMix == nil || clearedMix.Path != "/api/v1/auth/gitee/callback" || clearedMix.MaxAge != -1 {
+		t.Fatalf("expected gitee state cookie cleared on callback, got %+v", clearedMix)
+	}
+	if findCookie(recMix.Result().Cookies(), SessionCookieName) != nil {
+		t.Fatalf("must not issue session cookie on mix-up")
+	}
+
+	// 3. Valid Gitee callback -> 302 /plan + spotway_session cookie + clears gitee state cookie
+	reqGiteeCB := httptest.NewRequest(http.MethodGet, "/api/v1/auth/gitee/callback?code=g_ok&state="+url.QueryEscape(giteeLoc.Query().Get("state")), nil)
+	reqGiteeCB.AddCookie(giteeStateCookie)
+	recOK := httptest.NewRecorder()
+	router.ServeHTTP(recOK, reqGiteeCB)
+	if recOK.Code != http.StatusFound || recOK.Header().Get("Location") != "http://localhost:3000/plan" {
+		t.Fatalf("expected 302 to /plan, got %d %q", recOK.Code, recOK.Header().Get("Location"))
+	}
+	if sess := findCookie(recOK.Result().Cookies(), SessionCookieName); sess == nil || !sess.HttpOnly || sess.MaxAge != sessionMaxAgeSec {
+		t.Fatalf("expected valid session cookie, got %+v", sess)
+	}
+	if cleared := findCookie(recOK.Result().Cookies(), OAuthStateCookieName); cleared == nil || cleared.Path != "/api/v1/auth/gitee/callback" || cleared.MaxAge != -1 {
+		t.Fatalf("expected gitee state cookie cleared on success, got %+v", cleared)
+	}
+
+	// 4. Gitee callback error mappings: access_denied, verified email required, upstream error
+	reqDenied := httptest.NewRequest(http.MethodGet, "/api/v1/auth/gitee/callback?error=access_denied", nil)
+	recDenied := httptest.NewRecorder()
+	router.ServeHTTP(recDenied, reqDenied)
+	if recDenied.Code != http.StatusFound || recDenied.Header().Get("Location") != "http://localhost:3000/?error=oauth_denied" {
+		t.Fatalf("expected oauth_denied, got %d %q", recDenied.Code, recDenied.Header().Get("Location"))
+	}
+
+	giteeProvider.err = domain.ErrVerifiedEmailRequired
+	reqNoEmail := httptest.NewRequest(http.MethodGet, "/api/v1/auth/gitee/callback?code=g2&state="+url.QueryEscape(giteeLoc.Query().Get("state")), nil)
+	reqNoEmail.AddCookie(giteeStateCookie)
+	recNoEmail := httptest.NewRecorder()
+	router.ServeHTTP(recNoEmail, reqNoEmail)
+	if recNoEmail.Code != http.StatusFound || recNoEmail.Header().Get("Location") != "http://localhost:3000/?error=oauth_verified_email_required" {
+		t.Fatalf("expected oauth_verified_email_required, got %d %q", recNoEmail.Code, recNoEmail.Header().Get("Location"))
+	}
+
+	giteeProvider.err = errors.New("gitee 503")
+	reqUpstream := httptest.NewRequest(http.MethodGet, "/api/v1/auth/gitee/callback?code=g3&state="+url.QueryEscape(giteeLoc.Query().Get("state")), nil)
+	reqUpstream.AddCookie(giteeStateCookie)
+	recUpstream := httptest.NewRecorder()
+	router.ServeHTTP(recUpstream, reqUpstream)
+	if recUpstream.Code != http.StatusFound || recUpstream.Header().Get("Location") != "http://localhost:3000/?error=oauth_upstream_failed" {
+		t.Fatalf("expected oauth_upstream_failed, got %d %q", recUpstream.Code, recUpstream.Header().Get("Location"))
+	}
+
+	// 5. Unconfigured Gitee provider: /api/v1/auth/gitee/login redirects 302 to /?error=oauth_upstream_failed (NOT raw JSON)
+	ghOnlySvc := appauth.NewServiceWithProviders(repo, map[string]domain.OAuthProviderClient{
+		domain.ProviderGitHub: ghProvider,
+	}, appauth.Config{
+		AppBaseURL:       "http://localhost:8080",
+		FrontendBaseURL:  "http://localhost:3000",
+		OAuthStateSecret: "test-secret-32-bytes-hmac-key!!!",
+	})
+	ghOnlyRouter := NewRouter(RouterDeps{Auth: NewAuthHandler(ghOnlySvc, false)})
+	recUnconf := httptest.NewRecorder()
+	ghOnlyRouter.ServeHTTP(recUnconf, httptest.NewRequest(http.MethodGet, "/api/v1/auth/gitee/login?redirect=/", nil))
+	if recUnconf.Code != http.StatusFound || recUnconf.Header().Get("Location") != "http://localhost:3000/?error=oauth_upstream_failed" {
+		t.Fatalf("expected 302 redirect to oauth_upstream_failed for unconfigured gitee, got %d %q body=%s", recUnconf.Code, recUnconf.Header().Get("Location"), recUnconf.Body.String())
 	}
 }

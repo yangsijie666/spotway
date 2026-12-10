@@ -21,9 +21,10 @@ const (
 	CodeForbidden             = 20003
 	CodeVerifiedEmailRequired = 20004
 	CodeInviteRequired        = 20005
-	CodeInviteCodeInvalid     = 20006
-	CodeInviteCodeUnavailable = 20007
-	CodeNotFound              = 30001
+	CodeInviteCodeInvalid        = 20006
+	CodeInviteCodeUnavailable    = 20007
+	CodeOAuthProviderUnavailable = 20008
+	CodeNotFound                 = 30001
 	CodeVersionConflict       = 30002
 	CodeCategoryImmutable     = 30003
 	CodeDomainValidation      = 30004
@@ -49,9 +50,10 @@ var errorSpecs = map[int]errorSpec{
 	CodeForbidden:             {http.StatusForbidden, "access forbidden"},
 	CodeVerifiedEmailRequired: {http.StatusBadRequest, "verified email address is required"},
 	CodeInviteRequired:        {http.StatusForbidden, "invite code required to access workspace"},
-	CodeInviteCodeInvalid:     {http.StatusBadRequest, "invite code is invalid"},
-	CodeInviteCodeUnavailable: {http.StatusBadRequest, "invite code is expired, revoked, or exhausted"},
-	CodeNotFound:              {http.StatusNotFound, "resource not found"},
+	CodeInviteCodeInvalid:        {http.StatusBadRequest, "invite code is invalid"},
+	CodeInviteCodeUnavailable:    {http.StatusBadRequest, "invite code is expired, revoked, or exhausted"},
+	CodeOAuthProviderUnavailable: {http.StatusServiceUnavailable, "oauth provider is not configured"},
+	CodeNotFound:                 {http.StatusNotFound, "resource not found"},
 	CodeVersionConflict:       {http.StatusConflict, "version conflict, please refresh and retry"},
 	CodeCategoryImmutable:     {http.StatusBadRequest, "item category cannot be changed after creation"},
 	CodeDomainValidation:      {http.StatusBadRequest, "domain validation failed"},
@@ -129,6 +131,8 @@ func writeDomainError(w http.ResponseWriter, err error) {
 		writeBusinessError(w, CodeInviteCodeInvalid, "")
 	case errors.Is(err, domainAuth.ErrInviteCodeUnavailable):
 		writeBusinessError(w, CodeInviteCodeUnavailable, "")
+	case errors.Is(err, domainAuth.ErrOAuthProviderNotConfigured):
+		writeBusinessError(w, CodeOAuthProviderUnavailable, "")
 	case errors.Is(err, domainMedia.ErrMediaNotFound):
 		writeBusinessError(w, CodeMediaNotFound, "")
 	case errors.Is(err, domainMedia.ErrMediaTooLarge):

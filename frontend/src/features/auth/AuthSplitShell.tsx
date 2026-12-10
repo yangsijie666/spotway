@@ -9,6 +9,8 @@ import { EditorialTripShowcase } from "./EditorialTripShowcase";
 interface AuthSplitShellProps {
   /** Key identifying the active right-panel view for smooth transitions */
   viewKey: string;
+  /** Optional floating notice overlay anchored to the right action stage (0px form shift) */
+  stageNotice?: React.ReactNode;
   children: React.ReactNode;
 }
 
@@ -22,6 +24,7 @@ interface AuthSplitShellProps {
  */
 export const AuthSplitShell: React.FC<AuthSplitShellProps> = ({
   viewKey,
+  stageNotice,
   children,
 }) => {
   const reduce = useReducedMotion();
@@ -33,6 +36,12 @@ export const AuthSplitShell: React.FC<AuthSplitShellProps> = ({
 
       {/* Right: Focused Action Stage */}
       <div className="relative flex min-h-dvh lg:min-h-0 flex-col justify-between px-6 py-7 sm:px-10 lg:px-12 xl:px-16">
+        {stageNotice !== undefined && stageNotice !== null ? (
+          <div className="sw-stage-notice-region fixed left-1/2 bottom-[max(24px,env(safe-area-inset-bottom,0px))] -translate-x-1/2 z-50 w-max max-w-[calc(100vw-32px)] pointer-events-none lg:absolute lg:top-7 lg:bottom-auto lg:left-1/2 lg:-translate-x-1/2 lg:max-w-[calc(100%-48px)]">
+            {stageNotice}
+          </div>
+        ) : null}
+
         {/* Mobile Brand Header (prominent, crisp Chinese + English lockup) */}
         <header className="flex items-center justify-between lg:invisible lg:pointer-events-none">
           <BrandLogo tone="auto" height={52} />

@@ -3,8 +3,9 @@ package auth
 import "errors"
 
 var (
-	ErrInvalidOAuthState     = errors.New("invalid or expired oauth state")
-	ErrVerifiedEmailRequired = errors.New("verified email address is required")
+	ErrInvalidOAuthState          = errors.New("invalid or expired oauth state")
+	ErrOAuthProviderNotConfigured = errors.New("oauth provider is not configured")
+	ErrVerifiedEmailRequired      = errors.New("verified email address is required")
 	ErrSessionExpired        = errors.New("session expired")
 	ErrSessionRevoked        = errors.New("session revoked")
 	ErrUnauthorized          = errors.New("authentication required")

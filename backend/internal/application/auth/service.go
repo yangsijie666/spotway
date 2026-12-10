@@ -39,6 +39,7 @@ type UserDTO struct {
 
 type LoginStartResult struct {
 	AuthorizeURL      string
+	CallbackPath      string
 	Nonce             string
 	StateCookieValue  string
 	StateCookieMaxAge int
@@ -55,22 +56,37 @@ type RedeemInviteResult struct {
 }
 
 type oauthStatePayload struct {
+	Provider     string `json:"provider"`
 	Nonce        string `json:"nonce"`
 	RedirectPath string `json:"redirect_path"`
 	Exp          int64  `json:"exp"`
 }
 
 type Service struct {
-	repo     domain.AuthRepository
-	provider domain.OAuthProviderClient
-	cfg      Config
-	now      func() time.Time
+	repo      domain.AuthRepository
+	providers map[string]domain.OAuthProviderClient
+	cfg       Config
+	now       func() time.Time
 }
 
 func NewService(repo domain.AuthRepository, provider domain.OAuthProviderClient, cfg Config) *Service {
+	providers := map[string]domain.OAuthProviderClient{}
+	if provider != nil {
+		providers[domain.ProviderGitHub] = provider
+	}
+	return NewServiceWithProviders(repo, providers, cfg)
+}
+
+func NewServiceWithProviders(repo domain.AuthRepository, providers map[string]domain.OAuthProviderClient, cfg Config) *Service {
+	registered := make(map[string]domain.OAuthProviderClient, len(providers))
+	for name, client := range providers {
+		if domain.IsSupportedOAuthProvider(name) && client != nil {
+			registered[name] = client
+		}
+	}
 	return &Service{
-		repo:     repo,
-		provider: provider,
+		repo:      repo,
+		providers: registered,
 		cfg: Config{
 			AppBaseURL:       strings.TrimRight(cfg.AppBaseURL, "/"),
 			FrontendBaseURL:  strings.TrimRight(cfg.FrontendBaseURL, "/"),
@@ -81,12 +97,25 @@ func NewService(repo domain.AuthRepository, provider domain.OAuthProviderClient,
 }
 
 func (s *Service) StartGitHubLogin(redirectPath string) (LoginStartResult, error) {
+	return s.StartOAuthLogin(domain.ProviderGitHub, redirectPath)
+}
+
+func (s *Service) StartGiteeLogin(redirectPath string) (LoginStartResult, error) {
+	return s.StartOAuthLogin(domain.ProviderGitee, redirectPath)
+}
+
+func (s *Service) StartOAuthLogin(provider, redirectPath string) (LoginStartResult, error) {
+	client, err := s.providerClient(provider)
+	if err != nil {
+		return LoginStartResult{}, err
+	}
 	nonce, err := randomURLToken(24)
 	if err != nil {
 		return LoginStartResult{}, fmt.Errorf("generate oauth nonce: %w", err)
 	}
 	safePath := sanitizeRedirectPath(redirectPath)
 	payload := oauthStatePayload{
+		Provider:     provider,
 		Nonce:        nonce,
 		RedirectPath: safePath,
 		Exp:          s.now().Add(OAuthStateTTL).Unix(),
@@ -96,16 +125,45 @@ func (s *Service) StartGitHubLogin(redirectPath string) (LoginStartResult, error
 		return LoginStartResult{}, err
 	}
 
-	callbackURI := s.cfg.AppBaseURL + "/api/v1/auth/github/callback"
+	callbackPath := oauthCallbackPath(provider)
+	callbackURI := s.cfg.AppBaseURL + callbackPath
 	return LoginStartResult{
-		AuthorizeURL:      s.provider.AuthorizeURL(nonce, callbackURI),
+		AuthorizeURL:      client.AuthorizeURL(nonce, callbackURI),
+		CallbackPath:      callbackPath,
 		Nonce:             nonce,
 		StateCookieValue:  cookieVal,
 		StateCookieMaxAge: int(OAuthStateTTL.Seconds()),
 	}, nil
 }
 
+func (s *Service) providerClient(provider string) (domain.OAuthProviderClient, error) {
+	if !domain.IsSupportedOAuthProvider(provider) {
+		return nil, domain.ErrOAuthProviderNotConfigured
+	}
+	client := s.providers[provider]
+	if client == nil {
+		return nil, domain.ErrOAuthProviderNotConfigured
+	}
+	return client, nil
+}
+
+func oauthCallbackPath(provider string) string {
+	return "/api/v1/auth/" + provider + "/callback"
+}
+
 func (s *Service) CompleteGitHubCallback(ctx context.Context, code, queryState, stateCookieValue string) (CallbackResult, error) {
+	return s.CompleteOAuthCallback(ctx, domain.ProviderGitHub, code, queryState, stateCookieValue)
+}
+
+func (s *Service) CompleteGiteeCallback(ctx context.Context, code, queryState, stateCookieValue string) (CallbackResult, error) {
+	return s.CompleteOAuthCallback(ctx, domain.ProviderGitee, code, queryState, stateCookieValue)
+}
+
+func (s *Service) CompleteOAuthCallback(ctx context.Context, provider, code, queryState, stateCookieValue string) (CallbackResult, error) {
+	client, err := s.providerClient(provider)
+	if err != nil {
+		return CallbackResult{}, err
+	}
 	if strings.TrimSpace(code) == "" || strings.TrimSpace(queryState) == "" || strings.TrimSpace(stateCookieValue) == "" {
 		return CallbackResult{}, domain.ErrInvalidOAuthState
 	}
@@ -114,6 +172,9 @@ func (s *Service) CompleteGitHubCallback(ctx context.Context, code, queryState, 
 	if err != nil {
 		return CallbackResult{}, err
 	}
+	if payload.Provider != provider {
+		return CallbackResult{}, domain.ErrInvalidOAuthState
+	}
 	if s.now().Unix() > payload.Exp {
 		return CallbackResult{}, domain.ErrInvalidOAuthState
 	}
@@ -121,14 +182,17 @@ func (s *Service) CompleteGitHubCallback(ctx context.Context, code, queryState, 
 		return CallbackResult{}, domain.ErrInvalidOAuthState
 	}
 
-	callbackURI := s.cfg.AppBaseURL + "/api/v1/auth/github/callback"
-	accessToken, err := s.provider.ExchangeCode(ctx, code, callbackURI)
+	callbackURI := s.cfg.AppBaseURL + oauthCallbackPath(provider)
+	accessToken, err := client.ExchangeCode(ctx, code, callbackURI)
 	if err != nil {
 		return CallbackResult{}, err
 	}
-	profile, err := s.provider.FetchUserProfile(ctx, accessToken)
+	profile, err := client.FetchUserProfile(ctx, accessToken)
 	if err != nil {
 		return CallbackResult{}, err
+	}
+	if profile.Provider != provider {
+		return CallbackResult{}, domain.ErrInvalidOAuthState
 	}
 	if profile.VerifiedEmail.String() == "" {
 		return CallbackResult{}, domain.ErrVerifiedEmailRequired

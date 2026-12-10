@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 	appmedia "github.com/yangsijie666/spotway/backend/internal/application/media"
 	appplace "github.com/yangsijie666/spotway/backend/internal/application/place"
 	apptrip "github.com/yangsijie666/spotway/backend/internal/application/trip"
+	domainAuth "github.com/yangsijie666/spotway/backend/internal/domain/auth"
 	"github.com/yangsijie666/spotway/backend/internal/infrastructure/config"
 	infrafx "github.com/yangsijie666/spotway/backend/internal/infrastructure/fx"
 	"github.com/yangsijie666/spotway/backend/internal/infrastructure/oauth"
@@ -30,6 +32,13 @@ func main() {
 	flag.Parse()
 
 	cfg := config.Load()
+
+	if *mode != "cleanup" {
+		if err := cfg.Validate(); err != nil {
+			slog.Error("invalid server configuration", "error", err)
+			os.Exit(1)
+		}
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -61,14 +70,8 @@ func main() {
 	placeCacheRepo := postgres.NewPlaceCacheRepository(pool)
 	fxRepo := postgres.NewFxRepository(pool)
 
-	ghClient := oauth.NewGitHubClientWithBaseURLs(
-		cfg.GitHubClientID,
-		cfg.GitHubClientSecret,
-		cfg.GitHubOAuthBaseURL,
-		cfg.GitHubAPIBaseURL,
-		nil,
-	)
-	authSvc := appauth.NewService(authRepo, ghClient, appauth.Config{
+	oauthProviders, enabledProviders := buildOAuthProviders(cfg)
+	authSvc := appauth.NewServiceWithProviders(authRepo, oauthProviders, appauth.Config{
 		AppBaseURL:       cfg.AppBaseURL,
 		FrontendBaseURL:  cfg.FrontendBaseURL,
 		OAuthStateSecret: cfg.OAuthStateSecret,
@@ -80,13 +83,6 @@ func main() {
 		return
 	}
 
-	if err := cfg.Validate(); err != nil {
-		if cfg.CookieSecure || len(cfg.OAuthStateSecret) < 32 {
-			slog.Error("invalid server configuration", "error", err)
-			os.Exit(1)
-		}
-		slog.Warn("configuration incomplete; continuing for local dev", "reason", err)
-	}
 	if cfg.S3UsePathStyle && cfg.S3Endpoint != "" {
 		initCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		if err := objectStore.EnsureBucket(initCtx); err != nil {
@@ -157,7 +153,7 @@ func main() {
 	}
 
 	go func() {
-		slog.Info("spotway backend listening", "addr", cfg.HTTPAddr)
+		slog.Info("spotway backend listening", "addr", cfg.HTTPAddr, "oauth_providers", enabledProviders)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			slog.Error("http server failed", "error", err)
 			stop()
@@ -172,6 +168,32 @@ func main() {
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		slog.Error("graceful shutdown error", "error", err)
 	}
+}
+
+func buildOAuthProviders(cfg config.Config) (map[string]domainAuth.OAuthProviderClient, []string) {
+	providers := make(map[string]domainAuth.OAuthProviderClient, 2)
+	enabled := make([]string, 0, 2)
+	if strings.TrimSpace(cfg.GitHubClientID) != "" && strings.TrimSpace(cfg.GitHubClientSecret) != "" {
+		providers[domainAuth.ProviderGitHub] = oauth.NewGitHubClientWithBaseURLs(
+			cfg.GitHubClientID,
+			cfg.GitHubClientSecret,
+			cfg.GitHubOAuthBaseURL,
+			cfg.GitHubAPIBaseURL,
+			nil,
+		)
+		enabled = append(enabled, domainAuth.ProviderGitHub)
+	}
+	if strings.TrimSpace(cfg.GiteeClientID) != "" && strings.TrimSpace(cfg.GiteeClientSecret) != "" {
+		providers[domainAuth.ProviderGitee] = oauth.NewGiteeClientWithBaseURLs(
+			cfg.GiteeClientID,
+			cfg.GiteeClientSecret,
+			cfg.GiteeOAuthBaseURL,
+			cfg.GiteeAPIBaseURL,
+			nil,
+		)
+		enabled = append(enabled, domainAuth.ProviderGitee)
+	}
+	return providers, enabled
 }
 
 func runCleanupMode(

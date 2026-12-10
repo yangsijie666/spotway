@@ -173,3 +173,160 @@ func TestAuthRepository_EmailMergeIdentityStabilityAndDefaultTrip(t *testing.T) 
 		t.Fatalf("expected revoked session purged, got purged=%d err=%v", purged, err)
 	}
 }
+
+func TestAuthRepository_GiteeWaitlistCrossProviderAvatarPreservationAndNumericIDIsolation(t *testing.T) {
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		dsn = "postgres://spotway:spotway_dev@localhost:6432/spotway?sslmode=disable"
+	}
+	ctx := context.Background()
+	pool, err := NewPool(ctx, dsn, 5)
+	if err != nil {
+		t.Skipf("postgres unavailable at %s: %v", dsn, err)
+	}
+	t.Cleanup(pool.Close)
+
+	repo := NewAuthRepository(pool)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	uniq := uuid.NewString()[:8]
+
+	newGiteeEmail, _ := domain.NewEmail("gitee-new-" + uniq + "@spotway.app")
+	sharedEmail, _ := domain.NewEmail("shared-" + uniq + "@spotway.app")
+	isoGHEmail, _ := domain.NewEmail("iso-gh-" + uniq + "@spotway.app")
+	isoGiteeEmail, _ := domain.NewEmail("iso-gitee-" + uniq + "@spotway.app")
+	sharedNumericUID := "99" + uniq
+
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `DELETE FROM users WHERE email = ANY($1)`, []string{
+			newGiteeEmail.String(),
+			sharedEmail.String(),
+			isoGHEmail.String(),
+			isoGiteeEmail.String(),
+		})
+	})
+
+	// 1. Brand-new Gitee user -> waitlisted (activated_at IS NULL) + 1 default 1-day trip
+	newGiteeUser, err := repo.UpsertUserByOAuthIdentityWithDefaultTrip(ctx, domain.OAuthIdentityProfile{
+		Provider:       domain.ProviderGitee,
+		ProviderUserID: "gitee-new-" + uniq,
+		ProviderLogin:  "gitee_new_" + uniq,
+		DisplayName:    "新旅人",
+		VerifiedEmail:  newGiteeEmail,
+		AvatarURL:      "",
+	}, now)
+	if err != nil {
+		t.Fatalf("new gitee user upsert failed: %v", err)
+	}
+	if newGiteeUser.IsActive() || newGiteeUser.ActivatedAt() != nil || newGiteeUser.AccessStatus() != domain.AccessStatusWaitlisted {
+		t.Fatalf("expected new gitee user waitlisted, got status=%q activatedAt=%v", newGiteeUser.AccessStatus(), newGiteeUser.ActivatedAt())
+	}
+	var tripCount, dayCount int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM trips WHERE owner_user_id = $1`, newGiteeUser.ID()).Scan(&tripCount); err != nil || tripCount != 1 {
+		t.Fatalf("expected 1 default trip for new gitee user, got count=%d err=%v", tripCount, err)
+	}
+	if err := pool.QueryRow(ctx, `
+		SELECT count(*) FROM trip_days td JOIN trips tr ON tr.id = td.trip_id WHERE tr.owner_user_id = $1
+	`, newGiteeUser.ID()).Scan(&dayCount); err != nil || dayCount != 1 {
+		t.Fatalf("expected 1 default trip_day for new gitee user, got count=%d err=%v", dayCount, err)
+	}
+
+	// 2. Activated GitHub user with real avatar -> same-email Gitee login with empty avatar preserves user_id, activated_at, and avatar_url
+	ghRealAvatar := "https://avatars.githubusercontent.com/u/12345?v=4"
+	ghUser, err := repo.UpsertUserByOAuthIdentityWithDefaultTrip(ctx, domain.OAuthIdentityProfile{
+		Provider:       domain.ProviderGitHub,
+		ProviderUserID: "gh-act-" + uniq,
+		ProviderLogin:  "gh_act_" + uniq,
+		DisplayName:    "林屿",
+		VerifiedEmail:  sharedEmail,
+		AvatarURL:      ghRealAvatar,
+	}, now)
+	if err != nil {
+		t.Fatalf("github user upsert failed: %v", err)
+	}
+	activatedAt := now.Add(10 * time.Second)
+	if _, err := pool.Exec(ctx, `UPDATE users SET activated_at = $2 WHERE id = $1`, ghUser.ID(), activatedAt); err != nil {
+		t.Fatalf("activate github user: %v", err)
+	}
+
+	// First Gitee login (email-conflict merge branch) with empty avatar must NOT overwrite real avatar
+	mergedUser, err := repo.UpsertUserByOAuthIdentityWithDefaultTrip(ctx, domain.OAuthIdentityProfile{
+		Provider:       domain.ProviderGitee,
+		ProviderUserID: "gitee-link-" + uniq,
+		ProviderLogin:  "gitee_link_" + uniq,
+		DisplayName:    "林屿 Gitee",
+		VerifiedEmail:  sharedEmail,
+		AvatarURL:      "",
+	}, now.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("gitee email-merge upsert failed: %v", err)
+	}
+	if mergedUser.ID() != ghUser.ID() {
+		t.Fatalf("expected merged user_id %s, got %s", ghUser.ID(), mergedUser.ID())
+	}
+	if !mergedUser.IsActive() || mergedUser.ActivatedAt() == nil || !mergedUser.ActivatedAt().Equal(activatedAt) {
+		t.Fatalf("expected activated_at preserved %v, got %v", activatedAt, mergedUser.ActivatedAt())
+	}
+	if mergedUser.AvatarURL() != ghRealAvatar {
+		t.Fatalf("expected email-conflict branch to preserve existing avatar %q, got %q", ghRealAvatar, mergedUser.AvatarURL())
+	}
+
+	// Second Gitee login (identity-hit branch) with empty avatar must STILL preserve real avatar
+	reloginEmpty, err := repo.UpsertUserByOAuthIdentityWithDefaultTrip(ctx, domain.OAuthIdentityProfile{
+		Provider:       domain.ProviderGitee,
+		ProviderUserID: "gitee-link-" + uniq,
+		ProviderLogin:  "gitee_link_" + uniq,
+		DisplayName:    "林屿 Gitee 2",
+		VerifiedEmail:  sharedEmail,
+		AvatarURL:      "",
+	}, now.Add(2*time.Minute))
+	if err != nil {
+		t.Fatalf("gitee identity-hit relogin failed: %v", err)
+	}
+	if reloginEmpty.AvatarURL() != ghRealAvatar {
+		t.Fatalf("expected identity-hit branch to preserve existing avatar %q, got %q", ghRealAvatar, reloginEmpty.AvatarURL())
+	}
+
+	// Third Gitee login with non-empty avatar updates avatar_url
+	giteeRealAvatar := "https://foruda.gitee.com/avatar/real.png"
+	reloginWithAvatar, err := repo.UpsertUserByOAuthIdentityWithDefaultTrip(ctx, domain.OAuthIdentityProfile{
+		Provider:       domain.ProviderGitee,
+		ProviderUserID: "gitee-link-" + uniq,
+		ProviderLogin:  "gitee_link_" + uniq,
+		DisplayName:    "林屿 Gitee 3",
+		VerifiedEmail:  sharedEmail,
+		AvatarURL:      giteeRealAvatar,
+	}, now.Add(3*time.Minute))
+	if err != nil {
+		t.Fatalf("gitee avatar update failed: %v", err)
+	}
+	if reloginWithAvatar.AvatarURL() != giteeRealAvatar {
+		t.Fatalf("expected non-empty avatar updated to %q, got %q", giteeRealAvatar, reloginWithAvatar.AvatarURL())
+	}
+
+	// 3. Same numeric provider_user_id on GitHub vs Gitee with different emails must not collide
+	isoGH, err := repo.UpsertUserByOAuthIdentityWithDefaultTrip(ctx, domain.OAuthIdentityProfile{
+		Provider:       domain.ProviderGitHub,
+		ProviderUserID: sharedNumericUID,
+		ProviderLogin:  "iso_gh",
+		DisplayName:    "ISO GH",
+		VerifiedEmail:  isoGHEmail,
+		AvatarURL:      "",
+	}, now)
+	if err != nil {
+		t.Fatalf("iso github upsert failed: %v", err)
+	}
+	isoGitee, err := repo.UpsertUserByOAuthIdentityWithDefaultTrip(ctx, domain.OAuthIdentityProfile{
+		Provider:       domain.ProviderGitee,
+		ProviderUserID: sharedNumericUID,
+		ProviderLogin:  "iso_gitee",
+		DisplayName:    "ISO Gitee",
+		VerifiedEmail:  isoGiteeEmail,
+		AvatarURL:      "",
+	}, now)
+	if err != nil {
+		t.Fatalf("iso gitee upsert failed: %v", err)
+	}
+	if isoGH.ID() == isoGitee.ID() {
+		t.Fatalf("expected distinct users for same numeric provider_user_id across github and gitee")
+	}
+}
