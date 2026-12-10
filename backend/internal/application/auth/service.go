@@ -279,11 +279,43 @@ func (s *Service) PurgeExpiredSessionsBatch(ctx context.Context, limit int) (int
 }
 
 func (s *Service) FrontendErrorRedirectURL(errorCode string) string {
-	base := s.cfg.FrontendBaseURL
-	if base == "" {
-		base = "/"
+	return s.FrontendErrorRedirectURLForPath("/", errorCode)
+}
+
+// FrontendErrorRedirectURLForPath constructs the frontend OAuth error redirect URL.
+// Only known OAuth login surfaces ("/" and "/cli-auth") retain their path and query
+// parameters (e.g. ?req=...) so failed/cancelled CLI login returns to /cli-auth cleanly
+// without ever redirecting errors onto non-login routes.
+func (s *Service) FrontendErrorRedirectURLForPath(redirectPath, errorCode string) string {
+	safePath := sanitizeRedirectPath(redirectPath)
+	parsed, err := url.Parse(safePath)
+	if err != nil || parsed.Scheme != "" || parsed.Host != "" || !strings.HasPrefix(parsed.Path, "/") {
+		parsed = &url.URL{Path: "/"}
 	}
-	return base + "/?error=" + url.QueryEscape(errorCode)
+	cleanPath := strings.TrimRight(parsed.Path, "/")
+	if cleanPath != "/cli-auth" {
+		parsed = &url.URL{Path: "/"}
+	} else {
+		parsed.Path = "/cli-auth"
+		parsed.Fragment = ""
+	}
+	q := parsed.Query()
+	q.Set("error", errorCode)
+	parsed.RawQuery = q.Encode()
+	return s.cfg.FrontendBaseURL + parsed.String()
+}
+
+// ExtractRedirectPathFromState verifies the signed OAuth state cookie for the given provider
+// and returns its sanitized redirect path, falling back to "/" on any verification failure.
+func (s *Service) ExtractRedirectPathFromState(provider, stateCookieValue string) string {
+	if strings.TrimSpace(stateCookieValue) == "" {
+		return "/"
+	}
+	payload, err := s.verifyState(stateCookieValue)
+	if err != nil || payload.Provider != provider {
+		return "/"
+	}
+	return sanitizeRedirectPath(payload.RedirectPath)
 }
 
 func (s *Service) signState(payload oauthStatePayload) (string, error) {

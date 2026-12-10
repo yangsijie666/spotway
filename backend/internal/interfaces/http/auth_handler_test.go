@@ -686,3 +686,141 @@ func TestAuthHandler_GiteeRoutesCookiePathIsolationMixUpAndUnconfiguredRedirect(
 		t.Fatalf("expected 302 redirect to oauth_upstream_failed for unconfigured gitee, got %d %q body=%s", recUnconf.Code, recUnconf.Header().Get("Location"), recUnconf.Body.String())
 	}
 }
+
+func TestAuthHandler_OAuthErrorRedirectPreservesCliAuthReq(t *testing.T) {
+	email, _ := domain.NewEmail("cli-err@spotway.app")
+	ghProvider := &stubOAuthProvider{
+		profile: domain.OAuthIdentityProfile{
+			Provider:       domain.ProviderGitHub,
+			ProviderUserID: "gh-99",
+			ProviderLogin:  "clierr",
+			DisplayName:    "林屿",
+			VerifiedEmail:  email,
+		},
+	}
+	giteeProvider := &stubOAuthProvider{
+		profile: domain.OAuthIdentityProfile{
+			Provider:       domain.ProviderGitee,
+			ProviderUserID: "gt-99",
+			ProviderLogin:  "clierr-gt",
+			DisplayName:    "林屿",
+			VerifiedEmail:  email,
+		},
+	}
+	repo := &inMemoryAuthRepo{users: map[uuid.UUID]*domain.User{}, sessions: map[string]*domain.Session{}}
+	svc := appauth.NewServiceWithProviders(repo, map[string]domain.OAuthProviderClient{
+		domain.ProviderGitHub: ghProvider,
+		domain.ProviderGitee:  giteeProvider,
+	}, appauth.Config{
+		AppBaseURL:       "http://localhost:8080",
+		FrontendBaseURL:  "http://localhost:3000",
+		OAuthStateSecret: "test-secret-32-bytes-hmac-key!!!",
+	})
+	router := NewRouter(RouterDeps{Auth: NewAuthHandler(svc, false)})
+
+	const cliRedirect = "/cli-auth?req=req_tok_abc123"
+	findCookie := func(cookies []*http.Cookie, name string) *http.Cookie {
+		for _, c := range cookies {
+			if c.Name == name {
+				return c
+			}
+		}
+		return nil
+	}
+	assertRedirect := func(t *testing.T, locRaw, wantPath, wantReq, wantErr string) {
+		t.Helper()
+		u, err := url.Parse(locRaw)
+		if err != nil {
+			t.Fatalf("parse redirect %q: %v", locRaw, err)
+		}
+		if u.Scheme+"://"+u.Host != "http://localhost:3000" {
+			t.Fatalf("unexpected origin in %q", locRaw)
+		}
+		if u.Path != wantPath {
+			t.Fatalf("redirect path = %q, want %q (full=%q)", u.Path, wantPath, locRaw)
+		}
+		if gotReq := u.Query().Get("req"); gotReq != wantReq {
+			t.Fatalf("redirect req = %q, want %q (full=%q)", gotReq, wantReq, locRaw)
+		}
+		if gotErr := u.Query().Get("error"); gotErr != wantErr {
+			t.Fatalf("redirect error = %q, want %q (full=%q)", gotErr, wantErr, locRaw)
+		}
+	}
+
+	// Start GitHub login from /cli-auth?req=...
+	recStart := httptest.NewRecorder()
+	router.ServeHTTP(recStart, httptest.NewRequest(http.MethodGet, "/api/v1/auth/github/login?redirect="+url.QueryEscape(cliRedirect), nil))
+	if recStart.Code != http.StatusFound {
+		t.Fatalf("expected 302 start, got %d", recStart.Code)
+	}
+	ghStateCookie := findCookie(recStart.Result().Cookies(), OAuthStateCookieName)
+	ghStartLoc, _ := url.Parse(recStart.Header().Get("Location"))
+	ghNonce := ghStartLoc.Query().Get("state")
+
+	// 1. User cancels on GitHub -> stays on /cli-auth?req=...&error=oauth_denied
+	reqCancel := httptest.NewRequest(http.MethodGet, "/api/v1/auth/github/callback?error=access_denied", nil)
+	reqCancel.AddCookie(ghStateCookie)
+	recCancel := httptest.NewRecorder()
+	router.ServeHTTP(recCancel, reqCancel)
+	if recCancel.Code != http.StatusFound {
+		t.Fatalf("expected 302 on cancel, got %d", recCancel.Code)
+	}
+	assertRedirect(t, recCancel.Header().Get("Location"), "/cli-auth", "req_tok_abc123", "oauth_denied")
+
+	// 2. Callback fails with ErrVerifiedEmailRequired -> stays on /cli-auth?req=...&error=oauth_verified_email_required
+	ghProvider.err = domain.ErrVerifiedEmailRequired
+	reqNoEmail := httptest.NewRequest(http.MethodGet, "/api/v1/auth/github/callback?code=c1&state="+url.QueryEscape(ghNonce), nil)
+	reqNoEmail.AddCookie(ghStateCookie)
+	recNoEmail := httptest.NewRecorder()
+	router.ServeHTTP(recNoEmail, reqNoEmail)
+	if recNoEmail.Code != http.StatusFound {
+		t.Fatalf("expected 302 on unverified email, got %d", recNoEmail.Code)
+	}
+	assertRedirect(t, recNoEmail.Header().Get("Location"), "/cli-auth", "req_tok_abc123", "oauth_verified_email_required")
+
+	// 3. Callback fails with upstream error -> stays on /cli-auth?req=...&error=oauth_upstream_failed
+	ghProvider.err = errors.New("github 502")
+	reqUpstream := httptest.NewRequest(http.MethodGet, "/api/v1/auth/github/callback?code=c2&state="+url.QueryEscape(ghNonce), nil)
+	reqUpstream.AddCookie(ghStateCookie)
+	recUpstream := httptest.NewRecorder()
+	router.ServeHTTP(recUpstream, reqUpstream)
+	if recUpstream.Code != http.StatusFound {
+		t.Fatalf("expected 302 on upstream failure, got %d", recUpstream.Code)
+	}
+	assertRedirect(t, recUpstream.Header().Get("Location"), "/cli-auth", "req_tok_abc123", "oauth_upstream_failed")
+
+	// 4. Provider mix-up (GitHub state cookie sent to Gitee callback) must NOT trust cookie redirect -> falls back to /
+	reqMixup := httptest.NewRequest(http.MethodGet, "/api/v1/auth/gitee/callback?error=access_denied", nil)
+	reqMixup.AddCookie(ghStateCookie)
+	recMixup := httptest.NewRecorder()
+	router.ServeHTTP(recMixup, reqMixup)
+	assertRedirect(t, recMixup.Header().Get("Location"), "/", "", "oauth_denied")
+
+	// 5. Tampered cookie falls back to /
+	reqTampered := httptest.NewRequest(http.MethodGet, "/api/v1/auth/github/callback?error=access_denied", nil)
+	reqTampered.AddCookie(&http.Cookie{Name: OAuthStateCookieName, Value: "tampered.sig"})
+	recTampered := httptest.NewRecorder()
+	router.ServeHTTP(recTampered, reqTampered)
+	assertRedirect(t, recTampered.Header().Get("Location"), "/", "", "oauth_denied")
+
+	// 6. Unconfigured provider on oauthLogin preserves /cli-auth?req=...&error=oauth_upstream_failed
+	ghOnlySvc := appauth.NewServiceWithProviders(repo, map[string]domain.OAuthProviderClient{
+		domain.ProviderGitHub: ghProvider,
+	}, appauth.Config{
+		AppBaseURL:       "http://localhost:8080",
+		FrontendBaseURL:  "http://localhost:3000",
+		OAuthStateSecret: "test-secret-32-bytes-hmac-key!!!",
+	})
+	ghOnlyRouter := NewRouter(RouterDeps{Auth: NewAuthHandler(ghOnlySvc, false)})
+	recUnconf := httptest.NewRecorder()
+	ghOnlyRouter.ServeHTTP(recUnconf, httptest.NewRequest(http.MethodGet, "/api/v1/auth/gitee/login?redirect="+url.QueryEscape(cliRedirect), nil))
+	if recUnconf.Code != http.StatusFound {
+		t.Fatalf("expected 302 on unconfigured gitee, got %d", recUnconf.Code)
+	}
+	assertRedirect(t, recUnconf.Header().Get("Location"), "/cli-auth", "req_tok_abc123", "oauth_upstream_failed")
+
+	// 7. Open redirect attempt on unconfigured provider still falls back to /
+	recOpen := httptest.NewRecorder()
+	ghOnlyRouter.ServeHTTP(recOpen, httptest.NewRequest(http.MethodGet, "/api/v1/auth/gitee/login?redirect="+url.QueryEscape("https://evil.example/cli-auth?req=1"), nil))
+	assertRedirect(t, recOpen.Header().Get("Location"), "/", "", "oauth_upstream_failed")
+}

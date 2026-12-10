@@ -27,7 +27,8 @@ func ValidateCoords(lat, lng float64) error {
 }
 
 // IsInMainlandChina returns true when (lat, lng) lies inside Mainland China's GCJ-02 bounding region,
-// excluding Taiwan, Hong Kong, and Macau.
+// excluding Taiwan, Hong Kong, Macau, Korea, Japan/Okinawa, East China Sea, and neighboring
+// Southeast/South Asia regions (synced with `cli/src/geo.rs`).
 func IsInMainlandChina(lat, lng float64) bool {
 	if lng < 73.5 || lng > 135.1 || lat < 18.1 || lat > 53.6 {
 		return false
@@ -38,6 +39,29 @@ func IsInMainlandChina(lat, lng float64) bool {
 	}
 	// Exclude Hong Kong & Macau
 	if lat >= 22.1 && lat <= 22.56 && lng >= 113.5 && lng <= 114.5 {
+		return false
+	}
+	// Exclude Japan west of 135.1°E (Kyushu, western Honshu, Shikoku) and Okinawa/Ryukyu
+	if lng >= 129.4 && lat >= 30.0 && lat <= 38.0 {
+		return false
+	}
+	if lng >= 122.9 && lat >= 24.0 && lat <= 30.2 {
+		return false
+	}
+	// Exclude Korean Peninsula & Jeju
+	if lng >= 124.5 && lng <= 131.2 && lat >= 33.0 && lat <= 40.2 {
+		return false
+	}
+	// Exclude East China Sea / Pacific east of Zhejiang-Jiangsu-Shandong coastline
+	if lat < 37.0 && lng > 123.2 {
+		return false
+	}
+	// Exclude northern Southeast Asia (Hanoi, Ha Long Bay, Chiang Mai, Chiang Rai, Luang Prabang)
+	if lat < 21.12 && lng < 108.5 {
+		return false
+	}
+	// Exclude Myanmar / Bangladesh / Eastern India west of Yunnan & south of Tibet
+	if lat < 27.0 && lng < 97.4 {
 		return false
 	}
 	return true

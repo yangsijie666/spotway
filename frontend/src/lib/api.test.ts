@@ -215,4 +215,76 @@ describe("spotwayApi contract", () => {
       /\/api\/v1\/auth\/github\/login\?redirect=%2Fschedule$/,
     );
   });
+
+  it("exposes CLI auth error codes (20009/20010/20011) and calls CLI auth endpoints with credentials: include", async () => {
+    expect(API_ERROR_CODES.CLI_AUTH_REQUEST_EXPIRED).toBe(20009);
+    expect(API_ERROR_CODES.CLI_AUTH_REQUEST_ALREADY_HANDLED).toBe(20010);
+    expect(API_ERROR_CODES.CLI_AUTH_GRANT_INVALID).toBe(20011);
+
+    const expiredErr = new ApiError(20009, "cli authorization request expired", 410);
+    expect(expiredErr.isCliAuthExpired()).toBe(true);
+    const handledErr = new ApiError(20010, "cli authorization request already handled", 409);
+    expect(handledErr.isCliAuthAlreadyHandled()).toBe(true);
+    const notFoundErr = new ApiError(30001, "resource not found", 404);
+    expect(notFoundErr.isNotFound()).toBe(true);
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          code: 0,
+          msg: "",
+          data: {
+            status: "pending",
+            user_code: "K7M2-P9QX",
+            device_name: "MacBook-Pro.local",
+            callback_host: "127.0.0.1:54321",
+            expires_in_seconds: 582,
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    const reqInfo = await spotwayApi.getCliAuthRequest("req_abc");
+    expect(reqInfo).toEqual({
+      status: "pending",
+      user_code: "K7M2-P9QX",
+      device_name: "MacBook-Pro.local",
+      callback_host: "127.0.0.1:54321",
+      expires_in_seconds: 582,
+    });
+    expect(fetchMock.mock.calls[0][0]).toMatch(/\/api\/v1\/auth\/cli\/requests\/req_abc$/);
+    expect(fetchMock.mock.calls[0][1].credentials).toBe("include");
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          code: 0,
+          msg: "",
+          data: { redirect_url: "http://127.0.0.1:54321/callback?code=c1&state=s1" },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    const approved = await spotwayApi.approveCliAuthRequest("req_abc");
+    expect(approved.redirect_url).toBe("http://127.0.0.1:54321/callback?code=c1&state=s1");
+    expect(fetchMock.mock.calls[1][0]).toMatch(/\/api\/v1\/auth\/cli\/requests\/req_abc\/approve$/);
+    expect(fetchMock.mock.calls[1][1].method).toBe("POST");
+    expect(fetchMock.mock.calls[1][1].credentials).toBe("include");
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          code: 0,
+          msg: "",
+          data: { status: "denied" },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    const denied = await spotwayApi.denyCliAuthRequest("req_abc");
+    expect(denied).toEqual({ status: "denied" });
+    expect(fetchMock.mock.calls[2][0]).toMatch(/\/api\/v1\/auth\/cli\/requests\/req_abc\/deny$/);
+    expect(fetchMock.mock.calls[2][1].method).toBe("POST");
+    expect(fetchMock.mock.calls[2][1].credentials).toBe("include");
+  });
 });

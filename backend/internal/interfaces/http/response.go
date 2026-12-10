@@ -21,10 +21,13 @@ const (
 	CodeForbidden             = 20003
 	CodeVerifiedEmailRequired = 20004
 	CodeInviteRequired        = 20005
-	CodeInviteCodeInvalid        = 20006
-	CodeInviteCodeUnavailable    = 20007
-	CodeOAuthProviderUnavailable = 20008
-	CodeNotFound                 = 30001
+	CodeInviteCodeInvalid            = 20006
+	CodeInviteCodeUnavailable        = 20007
+	CodeOAuthProviderUnavailable     = 20008
+	CodeCLIAuthRequestExpired        = 20009
+	CodeCLIAuthRequestAlreadyHandled = 20010
+	CodeCLIAuthGrantInvalid          = 20011
+	CodeNotFound                     = 30001
 	CodeVersionConflict       = 30002
 	CodeCategoryImmutable     = 30003
 	CodeDomainValidation      = 30004
@@ -52,8 +55,11 @@ var errorSpecs = map[int]errorSpec{
 	CodeInviteRequired:        {http.StatusForbidden, "invite code required to access workspace"},
 	CodeInviteCodeInvalid:        {http.StatusBadRequest, "invite code is invalid"},
 	CodeInviteCodeUnavailable:    {http.StatusBadRequest, "invite code is expired, revoked, or exhausted"},
-	CodeOAuthProviderUnavailable: {http.StatusServiceUnavailable, "oauth provider is not configured"},
-	CodeNotFound:                 {http.StatusNotFound, "resource not found"},
+	CodeOAuthProviderUnavailable:     {http.StatusServiceUnavailable, "oauth provider is not configured"},
+	CodeCLIAuthRequestExpired:        {http.StatusGone, "cli authorization request expired"},
+	CodeCLIAuthRequestAlreadyHandled: {http.StatusConflict, "cli authorization request already handled"},
+	CodeCLIAuthGrantInvalid:          {http.StatusBadRequest, "invalid or expired cli authorization grant"},
+	CodeNotFound:                     {http.StatusNotFound, "resource not found"},
 	CodeVersionConflict:       {http.StatusConflict, "version conflict, please refresh and retry"},
 	CodeCategoryImmutable:     {http.StatusBadRequest, "item category cannot be changed after creation"},
 	CodeDomainValidation:      {http.StatusBadRequest, "domain validation failed"},
@@ -123,6 +129,7 @@ func writeDomainError(w http.ResponseWriter, err error) {
 	case errors.Is(err, domainAuth.ErrInvalidOAuthState):
 		writeBusinessError(w, CodeInvalidOAuthState, "")
 	case errors.Is(err, domainAuth.ErrForbidden),
+		errors.Is(err, domainAuth.ErrBrowserSessionRequired),
 		errors.Is(err, domainMedia.ErrMediaForbidden):
 		writeBusinessError(w, CodeForbidden, "")
 	case errors.Is(err, domainAuth.ErrVerifiedEmailRequired):
@@ -133,6 +140,17 @@ func writeDomainError(w http.ResponseWriter, err error) {
 		writeBusinessError(w, CodeInviteCodeUnavailable, "")
 	case errors.Is(err, domainAuth.ErrOAuthProviderNotConfigured):
 		writeBusinessError(w, CodeOAuthProviderUnavailable, "")
+	case errors.Is(err, domainAuth.ErrCLIAuthRequestExpired):
+		writeBusinessError(w, CodeCLIAuthRequestExpired, "")
+	case errors.Is(err, domainAuth.ErrCLIAuthRequestAlreadyHandled):
+		writeBusinessError(w, CodeCLIAuthRequestAlreadyHandled, "")
+	case errors.Is(err, domainAuth.ErrCLIAuthGrantInvalid):
+		writeBusinessError(w, CodeCLIAuthGrantInvalid, "")
+	case errors.Is(err, domainAuth.ErrCLIAuthRequestNotFound),
+		errors.Is(err, domainAuth.ErrCLISessionNotFound):
+		writeBusinessError(w, CodeNotFound, err.Error())
+	case errors.Is(err, domainAuth.ErrCLIAuthRequestInvalid):
+		writeBusinessError(w, CodeInvalidArgument, err.Error())
 	case errors.Is(err, domainMedia.ErrMediaNotFound):
 		writeBusinessError(w, CodeMediaNotFound, "")
 	case errors.Is(err, domainMedia.ErrMediaTooLarge):

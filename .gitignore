@@ -44,3 +44,6 @@ pnpm-debug.log*
 deploy/cloudflare-edge/node_modules/
 deploy/cloudflare-edge/.wrangler/
 backend/fly.toml
+
+# Rust CLI
+cli/target/

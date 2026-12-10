@@ -1,0 +1,33 @@
+[package]
+name = "spotway-cli"
+version = "0.1.0"
+edition = "2021"
+description = "Official SpotWay (标点旅行) CLI for travelers and AI agents"
+
+[lib]
+name = "spotway_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "spotway"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
+clap = { version = "4.5", features = ["derive", "env"] }
+gethostname = "0.5"
+open = "5.3"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "multipart"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+subtle = "2.6"
+tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "net", "time", "signal", "io-util", "fs"] }
+url = "2.5"
+uuid = { version = "1.12", features = ["v7", "serde"] }
+
+[dev-dependencies]
+tempfile = "3.15"

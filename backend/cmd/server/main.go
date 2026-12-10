@@ -65,6 +65,7 @@ func main() {
 	}
 
 	authRepo := postgres.NewAuthRepository(pool)
+	cliAuthRepo := postgres.NewCLIAuthRepository(pool)
 	tripRepo := postgres.NewTripRepository(pool)
 	mediaRepo := postgres.NewMediaRepository(pool)
 	placeCacheRepo := postgres.NewPlaceCacheRepository(pool)
@@ -76,10 +77,13 @@ func main() {
 		FrontendBaseURL:  cfg.FrontendBaseURL,
 		OAuthStateSecret: cfg.OAuthStateSecret,
 	})
+	cliAuthSvc := appauth.NewCLIAuthService(cliAuthRepo, appauth.CLIConfig{
+		FrontendBaseURL: cfg.FrontendBaseURL,
+	})
 	mediaSvc := appmedia.NewService(mediaRepo, objectStore)
 
 	if *mode == "cleanup" {
-		runCleanupMode(ctx, authSvc, mediaSvc, placeCacheRepo)
+		runCleanupMode(ctx, authSvc, cliAuthSvc, mediaSvc, placeCacheRepo)
 		return
 	}
 
@@ -134,7 +138,7 @@ func main() {
 
 	router := httpiface.NewRouter(httpiface.RouterDeps{
 		Health:           httpiface.NewHealthHandler(pool),
-		Auth:             httpiface.NewAuthHandler(authSvc, cfg.CookieSecure),
+		Auth:             httpiface.NewAuthHandler(authSvc, cfg.CookieSecure).WithCLIAuth(cliAuthSvc),
 		Trip:             httpiface.NewTripHandler(tripSvc),
 		Media:            httpiface.NewMediaHandler(mediaSvc),
 		Place:            httpiface.NewPlaceHandler(placeSvc),
@@ -199,13 +203,18 @@ func buildOAuthProviders(cfg config.Config) (map[string]domainAuth.OAuthProvider
 func runCleanupMode(
 	ctx context.Context,
 	authSvc *appauth.Service,
+	cliAuthSvc *appauth.CLIAuthService,
 	mediaSvc *appmedia.Service,
 	placeCache *postgres.PlaceCacheRepository,
 ) {
-	const batchLimit = 1000
-	slog.Info("starting spotway batched cleanup job", "batch_limit", batchLimit)
+	const (
+		batchLimit = 1000
+		maxBatches = 50
+		batchYield = 50 * time.Millisecond
+	)
+	slog.Info("starting spotway batched cleanup job", "batch_limit", batchLimit, "max_batches", maxBatches)
 
-	var totalOrphans, totalSessions, totalCache int64
+	var totalOrphans, totalSessions, totalCache, totalCLIRequests, totalCLITokens int64
 	for {
 		n, err := mediaSvc.PurgePendingOrphans(ctx, 24*time.Hour, batchLimit)
 		if err != nil {
@@ -239,10 +248,44 @@ func runCleanupMode(
 			break
 		}
 	}
+	totalCLIRequests = runBoundedCleanupLoop(ctx, "cli_auth_requests", maxBatches, batchLimit, batchYield, cliAuthSvc.PurgeCLIAuthRequestsBatch)
+	totalCLITokens = runBoundedCleanupLoop(ctx, "cli_tokens", maxBatches, batchLimit, batchYield, cliAuthSvc.PurgeExpiredCLITokensBatch)
 
 	slog.Info("spotway cleanup job finished",
 		"orphans_deleted", totalOrphans,
 		"sessions_deleted", totalSessions,
 		"place_cache_deleted", totalCache,
+		"cli_requests_deleted", totalCLIRequests,
+		"cli_tokens_deleted", totalCLITokens,
 	)
+}
+
+func runBoundedCleanupLoop(
+	ctx context.Context,
+	table string,
+	maxBatches, batchLimit int,
+	yield time.Duration,
+	purgeFn func(context.Context, int) (int64, error),
+) int64 {
+	var total int64
+	for batch := 0; batch < maxBatches; batch++ {
+		if ctx.Err() != nil {
+			break
+		}
+		n, err := purgeFn(ctx, batchLimit)
+		if err != nil {
+			slog.Error("purge cli auth batch failed", "table", table, "error", err)
+			break
+		}
+		total += n
+		if n < int64(batchLimit) {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return total
+		case <-time.After(yield):
+		}
+	}
+	return total
 }

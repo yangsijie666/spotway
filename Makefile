@@ -6,6 +6,7 @@ db-up:
 db-migrate:
 	docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U $${POSTGRES_USER:-spotway} -d $${POSTGRES_DB:-spotway} < backend/migrations/000003_allow_transport_end_day.up.sql
 	docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U $${POSTGRES_USER:-spotway} -d $${POSTGRES_DB:-spotway} < backend/migrations/000004_add_invite_codes_and_user_access.up.sql
+	docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U $${POSTGRES_USER:-spotway} -d $${POSTGRES_DB:-spotway} < backend/migrations/000005_add_cli_auth.up.sql
 
 db-down:
 	docker compose down

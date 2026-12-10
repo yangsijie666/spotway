@@ -8,6 +8,7 @@ import type { OAuthErrorIconKind, OAuthErrorNotice } from "./showcaseData";
 
 interface OAuthErrorPillProps {
   notice: OAuthErrorNotice | null;
+  dismissible?: boolean;
   onDismiss?: () => void;
 }
 
@@ -39,8 +40,10 @@ const NoticeIcon: React.FC<{ kind: OAuthErrorIconKind }> = ({ kind }) => {
  */
 export const OAuthErrorPill: React.FC<OAuthErrorPillProps> = ({
   notice,
+  dismissible,
   onDismiss,
 }) => {
+  const canDismiss = (dismissible ?? Boolean(onDismiss)) && Boolean(onDismiss);
   const reduce = useReducedMotion();
   const isMobileDock =
     typeof window !== "undefined" &&
@@ -60,7 +63,7 @@ export const OAuthErrorPill: React.FC<OAuthErrorPillProps> = ({
           exit={reduce ? { opacity: 0 } : { opacity: 0, y: exitY, scale: 0.97 }}
           transition={{ duration: 0.24, ease: EASE_OUT }}
           className={
-            onDismiss
+            canDismiss
               ? "sw-pill-notice"
               : "sw-pill-notice sw-pill-notice--persistent"
           }
@@ -75,7 +78,7 @@ export const OAuthErrorPill: React.FC<OAuthErrorPillProps> = ({
             </span>
             <span className="sw-pill-notice-desc">{notice.description}</span>
           </div>
-          {onDismiss ? (
+          {canDismiss ? (
             <>
               <span className="sw-pill-notice-sep" aria-hidden="true" />
               <button

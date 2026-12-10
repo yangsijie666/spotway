@@ -1,7 +1,8 @@
 import React from "react";
 import { describe, expect, it, vi } from "vitest";
 import { render, screen, fireEvent } from "@testing-library/react";
-import { TooltipProvider } from "@/components/motion/tooltip";
+import { Tooltip, TooltipProvider } from "@/components/motion/tooltip";
+import { CopyButton } from "./CopyButton";
 import { StayRangePopover } from "./StayRangePopover";
 import { OpenHoursQuickEditor } from "./OpenHoursQuickEditor";
 import { CurrencyAmount, PerCapitaBadge } from "./CurrencyDisplay";
@@ -202,6 +203,61 @@ describe("T09 shared business controls", () => {
       expect(dupKeyErrors).toHaveLength(0);
     } finally {
       consoleErrSpy.mockRestore();
+    }
+  });
+
+  it("CopyButton forwards ref/aria-describedby to Tooltip, omits native title when title={null}, and keeps idle state if clipboard copy fails", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const onCopied = vi.fn();
+    const failWriteText = vi.fn().mockRejectedValue(new Error("denied"));
+    const origExecCommand = document.execCommand;
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText: failWriteText },
+      configurable: true,
+    });
+    document.execCommand = vi.fn().mockReturnValue(false);
+
+    try {
+      render(
+        wrap(
+          <Tooltip content="点击复制经纬度坐标" openOnTap={false}>
+            <CopyButton
+              text="35.67620, 139.65030"
+              label="35.67620, 139.65030"
+              idleAriaLabel="复制当前选中地点坐标"
+              copiedAriaLabel="已复制坐标"
+              title={null}
+              variant="inline"
+              onCopied={onCopied}
+            />
+          </Tooltip>,
+        ),
+      );
+
+      const trigger = screen.getByRole("button", { name: "复制当前选中地点坐标" });
+      expect(trigger).not.toHaveAttribute("title");
+
+      // TooltipTrigger must have attached ref without warning and must open on focus/hover
+      const refWarnings = warnSpy.mock.calls.filter((args) =>
+        args.some((a) => typeof a === "string" && a.includes("TooltipTrigger")),
+      );
+      expect(refWarnings).toHaveLength(0);
+
+      fireEvent.pointerEnter(trigger, { pointerType: "mouse" });
+      expect(await screen.findByRole("tooltip")).toHaveTextContent(
+        "点击复制经纬度坐标",
+      );
+      expect(trigger).toHaveAttribute("aria-describedby");
+
+      // When both clipboard API and execCommand fail, button must NOT falsely enter copied state
+      fireEvent.click(trigger);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(trigger).toHaveAttribute("data-copied", "false");
+      expect(onCopied).not.toHaveBeenCalled();
+    } finally {
+      document.execCommand = origExecCommand;
+      warnSpy.mockRestore();
     }
   });
 });

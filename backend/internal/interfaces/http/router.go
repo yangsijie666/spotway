@@ -38,8 +38,34 @@ func NewRouter(deps RouterDeps) http.Handler {
 		mux.HandleFunc("GET /api/v1/auth/gitee/login", deps.Auth.GiteeLogin)
 		mux.HandleFunc("GET /api/v1/auth/gitee/callback", deps.Auth.GiteeCallback)
 		mux.Handle("GET /api/v1/auth/me", deps.Auth.RequireSession(http.HandlerFunc(deps.Auth.Me)))
-		mux.Handle("POST /api/v1/auth/logout", deps.Auth.RequireSession(http.HandlerFunc(deps.Auth.Logout)))
+		mux.Handle("POST /api/v1/auth/logout", deps.Auth.RequireSessionNoTouch(http.HandlerFunc(deps.Auth.Logout)))
 		mux.Handle("POST /api/v1/auth/invite/redeem", deps.Auth.RequireSession(inviteLimiter(http.HandlerFunc(deps.Auth.RedeemInvite))))
+
+		if deps.Auth.HasCLIAuth() {
+			trustEdge := strings.TrimSpace(deps.EdgeSharedSecret) != ""
+			cliStartIPLimiter := WithIPRateLimit(10, trustEdge)
+			cliStartGlobalLimiter := WithGlobalRateLimit(120)
+			cliTokenIPLimiter := WithIPRateLimit(10, trustEdge)
+			cliReadLimiter := WithUserRateLimit(30)
+			cliActionLimiter := WithUserRateLimit(10)
+			cliSessionsLimiter := WithUserRateLimit(30)
+			sameOrigin := RequireSameOrigin(deps.AllowedOrigin)
+
+			mux.Handle("POST /api/v1/auth/cli/start",
+				cliStartIPLimiter(cliStartGlobalLimiter(http.HandlerFunc(deps.Auth.CLIStart))))
+			mux.Handle("POST /api/v1/auth/cli/token",
+				cliTokenIPLimiter(http.HandlerFunc(deps.Auth.CLIExchangeToken)))
+			mux.Handle("GET /api/v1/auth/cli/requests/{requestId}",
+				deps.Auth.RequireSession(deps.Auth.RequireBrowserSession(deps.Auth.RequireActiveUser(cliReadLimiter(http.HandlerFunc(deps.Auth.CLIGetRequest))))))
+			mux.Handle("POST /api/v1/auth/cli/requests/{requestId}/approve",
+				deps.Auth.RequireSession(deps.Auth.RequireBrowserSession(deps.Auth.RequireActiveUser(sameOrigin(cliActionLimiter(http.HandlerFunc(deps.Auth.CLIApprove)))))))
+			mux.Handle("POST /api/v1/auth/cli/requests/{requestId}/deny",
+				deps.Auth.RequireSession(deps.Auth.RequireBrowserSession(deps.Auth.RequireActiveUser(sameOrigin(cliActionLimiter(http.HandlerFunc(deps.Auth.CLIDeny)))))))
+			mux.Handle("GET /api/v1/auth/cli/sessions",
+				deps.Auth.RequireSession(deps.Auth.RequireActiveUser(cliSessionsLimiter(http.HandlerFunc(deps.Auth.CLIListSessions)))))
+			mux.Handle("DELETE /api/v1/auth/cli/sessions/{sessionId}",
+				deps.Auth.RequireSessionNoTouch(deps.Auth.RequireActiveUser(cliSessionsLimiter(http.HandlerFunc(deps.Auth.CLIRevokeSession)))))
+		}
 	}
 
 	requireAuth := func(h http.HandlerFunc) http.Handler {
@@ -83,6 +109,24 @@ func NewRouter(deps RouterDeps) http.Handler {
 	}
 
 	return withLogging(withEdgeSecret(withCORS(mux, deps.AllowedOrigin), deps.EdgeSharedSecret))
+}
+
+func RequireSameOrigin(allowedOrigin string) func(http.Handler) http.Handler {
+	expected := strings.TrimRight(strings.TrimSpace(allowedOrigin), "/")
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+				writeBusinessError(w, CodeForbidden, "")
+				return
+			}
+			origin := strings.TrimRight(strings.TrimSpace(r.Header.Get("Origin")), "/")
+			if origin == "" || expected == "" || origin != expected {
+				writeBusinessError(w, CodeForbidden, "")
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
 }
 
 func withEdgeSecret(next http.Handler, expectedSecret string) http.Handler {

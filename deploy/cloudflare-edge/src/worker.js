@@ -12,6 +12,11 @@ async function handleApiProxy(request, env) {
   const headers = new Headers(request.headers);
   headers.delete("host");
   headers.delete("x-edge-secret");
+  headers.delete("x-edge-client-ip");
+  const clientIp = request.headers.get("cf-connecting-ip");
+  if (clientIp) {
+    headers.set("x-edge-client-ip", clientIp);
+  }
   headers.set("x-forwarded-host", incomingUrl.host);
   headers.set("x-forwarded-proto", incomingUrl.protocol.replace(/:$/, ""));
   if (env.EDGE_SHARED_SECRET) {

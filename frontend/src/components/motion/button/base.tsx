@@ -68,7 +68,7 @@ const VARIANT_CLASS: Record<ButtonVariant, string> = {
     "border border-border bg-card text-foreground hover:border-border-strong hover:bg-foreground/[0.04]",
   ghost: "text-muted-foreground hover:text-foreground hover:bg-foreground/[0.05]",
   outline:
-    "border border-border-strong bg-background text-foreground hover:bg-card hover:border-foreground/20",
+    "border border-border-strong bg-background text-foreground hover:bg-card hover:border-foreground/20 dark:border-white/[0.16] dark:bg-white/[0.06] dark:hover:border-white/[0.28] dark:hover:bg-white/[0.12]",
   destructive: "bg-destructive text-white hover:bg-destructive/90",
   brand: "bg-[#C44225] text-white hover:bg-[#B33A1E] active:bg-[#9D3219]",
 };

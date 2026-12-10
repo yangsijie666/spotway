@@ -2,7 +2,8 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import L from 'leaflet';
-import { AlertCircle, Check, Copy, Minus, Plus, RefreshCw, Scan } from 'lucide-react';
+import { AlertCircle, Minus, Plus, RefreshCw, Scan } from 'lucide-react';
+import { CopyButton } from '@/components/CopyButton';
 import { Tooltip } from '@/components/motion/tooltip';
 import { BeModal } from '@/components/ui/BeModal';
 import { MapSourceSwitcher } from '@/components/MapSourceSwitcher';
@@ -81,32 +82,6 @@ function buildPreviewPinIcon(label: string, isMain: boolean, isHighlighted: bool
   });
 }
 
-async function copyCoordsText(text: string): Promise<boolean> {
-  try {
-    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch {
-    // Fallback below
-  }
-  try {
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    ta.setAttribute('readonly', '');
-    ta.style.position = 'fixed';
-    ta.style.top = '-9999px';
-    ta.style.opacity = '0';
-    document.body.appendChild(ta);
-    ta.select();
-    const ok = document.execCommand('copy');
-    document.body.removeChild(ta);
-    return ok;
-  } catch {
-    return false;
-  }
-}
-
 export const LocationPreviewModal: React.FC<Props> = ({ state, onClose }) => {
   const mapElRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
@@ -117,7 +92,6 @@ export const LocationPreviewModal: React.FC<Props> = ({ state, onClose }) => {
   const allBoundsRef = useRef<L.LatLngBounds | null>(null);
   const triedSourcesRef = useRef<Set<MapTileSourceId>>(new Set());
   const allowAutoFallbackRef = useRef<boolean>(!hasUserSavedMapTileSource());
-  const copyTimerRef = useRef<number | null>(null);
 
   const [tileSource, setTileSource] = useState<MapTileSourceId>(() =>
     loadSavedMapTileSource(),
@@ -126,7 +100,6 @@ export const LocationPreviewModal: React.FC<Props> = ({ state, onClose }) => {
   const [mapReadySeq, setMapReadySeq] = useState(0);
   const [retryTileSeq, setRetryTileSeq] = useState(0);
   const [hoveredId, setHoveredId] = useState<string | null>(null);
-  const [copiedCoords, setCopiedCoords] = useState(false);
 
   useEffect(
     () =>
@@ -136,14 +109,6 @@ export const LocationPreviewModal: React.FC<Props> = ({ state, onClose }) => {
       }),
     [],
   );
-
-  useEffect(() => {
-    return () => {
-      if (copyTimerRef.current !== null) {
-        window.clearTimeout(copyTimerRef.current);
-      }
-    };
-  }, []);
 
   const handleManualTileSourceChange = (nextId: MapTileSourceId) => {
     allowAutoFallbackRef.current = false;
@@ -213,7 +178,6 @@ export const LocationPreviewModal: React.FC<Props> = ({ state, onClose }) => {
   useEffect(() => {
     if (!state) return;
     setHoveredId(null);
-    setCopiedCoords(false);
     if (state.initialFocusId && points.some((p) => p.id === state.initialFocusId)) {
       setActiveId(state.initialFocusId);
     } else if (points[0]) {
@@ -404,7 +368,6 @@ export const LocationPreviewModal: React.FC<Props> = ({ state, onClose }) => {
 
   const handleSelectPoint = (pt: PreviewPoint) => {
     setActiveId(pt.id);
-    setCopiedCoords(false);
     focusPoint(pt);
   };
 
@@ -416,17 +379,6 @@ export const LocationPreviewModal: React.FC<Props> = ({ state, onClose }) => {
         animate: !prefersReducedMotion(),
       });
     }
-  };
-
-  const handleCopyCoords = async (pt: PreviewPoint) => {
-    const ok = await copyCoordsText(`${pt.lat.toFixed(5)}, ${pt.lng.toFixed(5)}`);
-    if (!ok) return;
-    setCopiedCoords(true);
-    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
-    copyTimerRef.current = window.setTimeout(() => {
-      setCopiedCoords(false);
-      copyTimerRef.current = null;
-    }, 1600);
   };
 
   return (
@@ -519,26 +471,16 @@ export const LocationPreviewModal: React.FC<Props> = ({ state, onClose }) => {
 
               <div className="sw-lpv-dock">
                 <Tooltip content="点击复制经纬度坐标" openOnTap={false}>
-                  <button
-                    type="button"
+                  <CopyButton
+                    key={activePoint.id}
+                    text={`${activePoint.lat.toFixed(5)}, ${activePoint.lng.toFixed(5)}`}
+                    label={`${activePoint.lat.toFixed(5)}, ${activePoint.lng.toFixed(5)}`}
+                    idleAriaLabel="复制当前选中地点坐标"
+                    copiedAriaLabel="已复制坐标"
+                    title={null}
+                    variant="inline"
                     className="sw-lpv-coords-btn tabular-nums"
-                    onClick={() => handleCopyCoords(activePoint)}
-                    aria-label="复制当前选中地点坐标"
-                  >
-                    {copiedCoords ? (
-                      <>
-                        <Check className="size-3.5 text-emerald-600" strokeWidth={2.2} aria-hidden="true" />
-                        <span className="text-emerald-700">已复制坐标</span>
-                      </>
-                    ) : (
-                      <>
-                        <Copy className="size-3 opacity-65" strokeWidth={1.7} aria-hidden="true" />
-                        <span>
-                          {activePoint.lat.toFixed(5)}, {activePoint.lng.toFixed(5)}
-                        </span>
-                      </>
-                    )}
-                  </button>
+                  />
                 </Tooltip>
 
                 <NavigationDropdown
@@ -603,26 +545,15 @@ export const LocationPreviewModal: React.FC<Props> = ({ state, onClose }) => {
                   {activePoint.address && (
                     <div className="sw-lpv-float-addr">{activePoint.address}</div>
                   )}
-                  <button
-                    type="button"
+                  <CopyButton
+                    key={activePoint.id}
+                    text={`${activePoint.lat.toFixed(5)}, ${activePoint.lng.toFixed(5)}`}
+                    label={`${activePoint.lat.toFixed(5)}, ${activePoint.lng.toFixed(5)}`}
+                    idleAriaLabel="复制经纬度坐标"
+                    copiedAriaLabel="已复制坐标"
+                    variant="inline"
                     className="sw-lpv-coords-inline tabular-nums"
-                    onClick={() => handleCopyCoords(activePoint)}
-                    aria-label="复制经纬度坐标"
-                  >
-                    {copiedCoords ? (
-                      <>
-                        <Check className="size-3 text-emerald-600" strokeWidth={2.2} aria-hidden="true" />
-                        <span className="text-emerald-700">已复制坐标</span>
-                      </>
-                    ) : (
-                      <>
-                        <Copy className="size-2.5 opacity-60" strokeWidth={1.8} aria-hidden="true" />
-                        <span>
-                          {activePoint.lat.toFixed(5)}, {activePoint.lng.toFixed(5)}
-                        </span>
-                      </>
-                    )}
-                  </button>
+                  />
                 </div>
                 <div className="shrink-0">
                   <NavigationDropdown

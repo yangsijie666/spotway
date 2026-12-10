@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/google/uuid"
 	appauth "github.com/yangsijie666/spotway/backend/internal/application/auth"
 	domain "github.com/yangsijie666/spotway/backend/internal/domain/auth"
 )
@@ -18,10 +19,24 @@ const (
 	sessionMaxAgeSec     = 2592000 // 30 days
 )
 
+type AuthMethod string
+
+const (
+	AuthMethodBrowserCookie AuthMethod = "browser_cookie"
+	AuthMethodCLIToken      AuthMethod = "cli_token"
+)
+
+type AuthPrincipal struct {
+	Method     AuthMethod
+	CLITokenID *uuid.UUID
+}
+
 type authContextKey struct{}
+type authPrincipalContextKey struct{}
 
 type AuthHandler struct {
 	svc          *appauth.Service
+	cliSvc       *appauth.CLIAuthService
 	cookieSecure bool
 }
 
@@ -30,6 +45,15 @@ func NewAuthHandler(svc *appauth.Service, cookieSecure bool) *AuthHandler {
 		svc:          svc,
 		cookieSecure: cookieSecure,
 	}
+}
+
+func (h *AuthHandler) WithCLIAuth(cliSvc *appauth.CLIAuthService) *AuthHandler {
+	h.cliSvc = cliSvc
+	return h
+}
+
+func (h *AuthHandler) HasCLIAuth() bool {
+	return h != nil && h.cliSvc != nil
 }
 
 func CurrentUserFromContext(ctx context.Context) (*domain.User, bool) {
@@ -41,8 +65,56 @@ func ContextWithUser(ctx context.Context, u *domain.User) context.Context {
 	return context.WithValue(ctx, authContextKey{}, u)
 }
 
+func AuthPrincipalFromContext(ctx context.Context) (AuthPrincipal, bool) {
+	p, ok := ctx.Value(authPrincipalContextKey{}).(AuthPrincipal)
+	return p, ok
+}
+
+func ContextWithPrincipal(ctx context.Context, p AuthPrincipal) context.Context {
+	return context.WithValue(ctx, authPrincipalContextKey{}, p)
+}
+
 func (h *AuthHandler) RequireSession(next http.Handler) http.Handler {
+	return h.authenticateRequest(next, false)
+}
+
+func (h *AuthHandler) RequireSessionNoTouch(next http.Handler) http.Handler {
+	return h.authenticateRequest(next, true)
+}
+
+func (h *AuthHandler) authenticateRequest(next http.Handler, skipTouch bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		authHeader := strings.TrimSpace(r.Header.Get("Authorization"))
+		if authHeader != "" {
+			if h.cliSvc == nil {
+				writeBusinessError(w, CodeUnauthorized, "")
+				return
+			}
+			scheme, rawToken, ok := strings.Cut(authHeader, " ")
+			if !ok || !strings.EqualFold(scheme, "Bearer") {
+				writeBusinessError(w, CodeUnauthorized, "")
+				return
+			}
+			rawToken = strings.TrimSpace(rawToken)
+			if !strings.HasPrefix(rawToken, domain.CLITokenPrefix) {
+				writeBusinessError(w, CodeUnauthorized, "")
+				return
+			}
+			user, tok, err := h.cliSvc.AuthenticateToken(r.Context(), rawToken, skipTouch)
+			if err != nil {
+				writeDomainError(w, err)
+				return
+			}
+			tokID := tok.ID()
+			ctx := ContextWithUser(r.Context(), user)
+			ctx = ContextWithPrincipal(ctx, AuthPrincipal{
+				Method:     AuthMethodCLIToken,
+				CLITokenID: &tokID,
+			})
+			next.ServeHTTP(w, r.WithContext(ctx))
+			return
+		}
+
 		cookie, err := r.Cookie(SessionCookieName)
 		if err != nil || cookie.Value == "" {
 			writeBusinessError(w, CodeUnauthorized, "")
@@ -53,7 +125,20 @@ func (h *AuthHandler) RequireSession(next http.Handler) http.Handler {
 			writeDomainError(w, err)
 			return
 		}
-		next.ServeHTTP(w, r.WithContext(ContextWithUser(r.Context(), user)))
+		ctx := ContextWithUser(r.Context(), user)
+		ctx = ContextWithPrincipal(ctx, AuthPrincipal{Method: AuthMethodBrowserCookie})
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+func (h *AuthHandler) RequireBrowserSession(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		principal, ok := AuthPrincipalFromContext(r.Context())
+		if !ok || principal.Method != AuthMethodBrowserCookie {
+			writeDomainError(w, domain.ErrBrowserSessionRequired)
+			return
+		}
+		next.ServeHTTP(w, r)
 	})
 }
 
@@ -98,7 +183,7 @@ func (h *AuthHandler) oauthLogin(w http.ResponseWriter, r *http.Request, provide
 	if err != nil {
 		if errors.Is(err, domain.ErrOAuthProviderNotConfigured) {
 			slog.Warn("oauth provider is not configured", "provider", provider)
-			http.Redirect(w, r, h.svc.FrontendErrorRedirectURL("oauth_upstream_failed"), http.StatusFound)
+			http.Redirect(w, r, h.svc.FrontendErrorRedirectURLForPath(redirectPath, "oauth_upstream_failed"), http.StatusFound)
 			return
 		}
 		writeDomainError(w, err)
@@ -133,18 +218,23 @@ func (h *AuthHandler) oauthCallback(w http.ResponseWriter, r *http.Request, prov
 		SameSite: http.SameSiteLaxMode,
 	})
 
+	stateCookie, cookieErr := r.Cookie(OAuthStateCookieName)
+	errorRedirectPath := "/"
+	if cookieErr == nil && stateCookie.Value != "" {
+		errorRedirectPath = h.svc.ExtractRedirectPathFromState(provider, stateCookie.Value)
+	}
+
 	if oauthErr := strings.TrimSpace(r.URL.Query().Get("error")); oauthErr != "" {
 		errKey := "oauth_upstream_failed"
 		if oauthErr == "access_denied" {
 			errKey = "oauth_denied"
 		}
 		slog.Warn("oauth callback returned provider error", "provider", provider, "oauth_error", oauthErr)
-		http.Redirect(w, r, h.svc.FrontendErrorRedirectURL(errKey), http.StatusFound)
+		http.Redirect(w, r, h.svc.FrontendErrorRedirectURLForPath(errorRedirectPath, errKey), http.StatusFound)
 		return
 	}
 
-	stateCookie, err := r.Cookie(OAuthStateCookieName)
-	if err != nil || stateCookie.Value == "" {
+	if cookieErr != nil || stateCookie.Value == "" {
 		http.Redirect(w, r, h.svc.FrontendErrorRedirectURL("oauth_state_invalid"), http.StatusFound)
 		return
 	}
@@ -165,7 +255,7 @@ func (h *AuthHandler) oauthCallback(w http.ResponseWriter, r *http.Request, prov
 		default:
 			slog.Error("oauth callback failed", "provider", provider, "error", err)
 		}
-		http.Redirect(w, r, h.svc.FrontendErrorRedirectURL(errKey), http.StatusFound)
+		http.Redirect(w, r, h.svc.FrontendErrorRedirectURLForPath(errorRedirectPath, errKey), http.StatusFound)
 		return
 	}
 
@@ -197,6 +287,21 @@ func (h *AuthHandler) Me(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *AuthHandler) Logout(w http.ResponseWriter, r *http.Request) {
+	if principal, ok := AuthPrincipalFromContext(r.Context()); ok && principal.Method == AuthMethodCLIToken {
+		user, userOK := CurrentUserFromContext(r.Context())
+		if !userOK || h.cliSvc == nil || principal.CLITokenID == nil {
+			writeBusinessError(w, CodeUnauthorized, "")
+			return
+		}
+		if err := h.cliSvc.RevokeSession(r.Context(), user.ID(), *principal.CLITokenID); err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{
+			"logged_out": true,
+		})
+		return
+	}
 	if cookie, err := r.Cookie(SessionCookieName); err == nil && cookie.Value != "" {
 		if err := h.svc.Logout(r.Context(), cookie.Value); err != nil {
 			writeDomainError(w, err)
