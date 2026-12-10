@@ -1,19 +1,24 @@
 package http
 
 import (
+	"crypto/subtle"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 )
 
+const EdgeSecretHeaderName = "X-Edge-Secret"
+
 type RouterDeps struct {
-	Health        *HealthHandler
-	Auth          *AuthHandler
-	Trip          *TripHandler
-	Media         *MediaHandler
-	Place         *PlaceHandler
-	Fx            *FxHandler
-	AllowedOrigin string
+	Health           *HealthHandler
+	Auth             *AuthHandler
+	Trip             *TripHandler
+	Media            *MediaHandler
+	Place            *PlaceHandler
+	Fx               *FxHandler
+	AllowedOrigin    string
+	EdgeSharedSecret string
 }
 
 func NewRouter(deps RouterDeps) http.Handler {
@@ -75,7 +80,23 @@ func NewRouter(deps RouterDeps) http.Handler {
 		mux.Handle("GET /api/v1/fx-rates", requireAuth(deps.Fx.GetRates))
 	}
 
-	return withLogging(withCORS(mux, deps.AllowedOrigin))
+	return withLogging(withEdgeSecret(withCORS(mux, deps.AllowedOrigin), deps.EdgeSharedSecret))
+}
+
+func withEdgeSecret(next http.Handler, expectedSecret string) http.Handler {
+	secret := strings.TrimSpace(expectedSecret)
+	if secret == "" {
+		return next
+	}
+	expectedBytes := []byte(secret)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		provided := r.Header.Get(EdgeSecretHeaderName)
+		if subtle.ConstantTimeCompare([]byte(provided), expectedBytes) != 1 {
+			writeBusinessError(w, CodeForbidden, "")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func withCORS(next http.Handler, allowedOrigin string) http.Handler {

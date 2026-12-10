@@ -137,13 +137,14 @@ func main() {
 	}()
 
 	router := httpiface.NewRouter(httpiface.RouterDeps{
-		Health:        httpiface.NewHealthHandler(pool),
-		Auth:          httpiface.NewAuthHandler(authSvc, cfg.CookieSecure),
-		Trip:          httpiface.NewTripHandler(tripSvc),
-		Media:         httpiface.NewMediaHandler(mediaSvc),
-		Place:         httpiface.NewPlaceHandler(placeSvc),
-		Fx:            httpiface.NewFxHandler(fxSvc),
-		AllowedOrigin: cfg.CORSAllowedOrigin,
+		Health:           httpiface.NewHealthHandler(pool),
+		Auth:             httpiface.NewAuthHandler(authSvc, cfg.CookieSecure),
+		Trip:             httpiface.NewTripHandler(tripSvc),
+		Media:            httpiface.NewMediaHandler(mediaSvc),
+		Place:            httpiface.NewPlaceHandler(placeSvc),
+		Fx:               httpiface.NewFxHandler(fxSvc),
+		AllowedOrigin:    cfg.CORSAllowedOrigin,
+		EdgeSharedSecret: cfg.EdgeSharedSecret,
 	})
 
 	srv := &http.Server{

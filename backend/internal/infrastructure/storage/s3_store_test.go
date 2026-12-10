@@ -39,6 +39,32 @@ func TestS3ObjectStore_VirtualHostPresignOffline(t *testing.T) {
 	}
 }
 
+func TestS3ObjectStore_PathStyleMediaPrefixPresignOffline(t *testing.T) {
+	store, err := NewS3ObjectStore(S3Config{
+		Endpoint:        "https://example-account.r2.cloudflarestorage.com",
+		PublicEndpoint:  "https://spotway.app/media",
+		UsePathStyle:    true,
+		Region:          "auto",
+		Bucket:          "spotway-media",
+		AccessKeyID:     "AKIAEXAMPLE",
+		SecretAccessKey: "SECRETEXAMPLE",
+	})
+	if err != nil {
+		t.Fatalf("NewS3ObjectStore failed: %v", err)
+	}
+
+	u, err := store.PresignGetURL(context.Background(), "trip-1/abc.webp", 6*time.Hour)
+	if err != nil {
+		t.Fatalf("PresignGetURL failed: %v", err)
+	}
+	if !strings.HasPrefix(u, "https://spotway.app/media/spotway-media/trip-1/abc.webp?") {
+		t.Fatalf("expected path-style /media prefix public URL, got %q", u)
+	}
+	if !strings.Contains(u, "X-Amz-Signature=") {
+		t.Fatalf("expected SigV4 signature in URL, got %q", u)
+	}
+}
+
 func TestS3ObjectStore_RealLocalMinIOStreamUploadPresignAndDelete(t *testing.T) {
 	endpoint := os.Getenv("TEST_S3_ENDPOINT")
 	if endpoint == "" {

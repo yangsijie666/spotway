@@ -36,4 +36,11 @@ backend/coverage.out
 # Logs
 *.log
 npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
 pnpm-debug.log*
+
+# Cloudflare Edge Deploy & Local Fly Origin Config
+deploy/cloudflare-edge/node_modules/
+deploy/cloudflare-edge/.wrangler/
+backend/fly.toml

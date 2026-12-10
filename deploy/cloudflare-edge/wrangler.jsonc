@@ -1,0 +1,40 @@
+// SpotWay Unified Cloudflare Edge Worker
+// - Serves statically exported Next.js frontend (frontend/out) via Workers Static Assets ($0 unlimited egress)
+// - Reverse-proxies /api/* to Fly.io Singapore same-origin (zero CORS preflight, SameSite=Lax cookie intact)
+// - Serves /media/* directly from R2 bucket binding after verifying AWS SigV4 presigned URLs
+//   (bypasses r2.cloudflarestorage.com SNI blocking in Mainland China, $0 egress)
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "spotway-edge",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": false,
+  "assets": {
+    "directory": "../../frontend/out",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*", "/media/*"]
+  },
+  "routes": [
+    {
+      "pattern": "spotway.app",
+      "custom_domain": true
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "MEDIA_BUCKET",
+      "bucket_name": "spotway-media"
+    }
+  ],
+  "vars": {
+    "S3_BUCKET": "spotway-media",
+    "S3_REGION": "auto",
+    "MEDIA_PATH_PREFIX": "/media"
+  }
+  // Required secrets (set once via wrangler so origin URL & keys never enter public git):
+  //   npx wrangler secret put API_ORIGIN           # e.g. https://spotway-api-x8k2.fly.dev
+  //   npx wrangler secret put EDGE_SHARED_SECRET   # same 32+ byte random string set on Fly.io
+  //   npx wrangler secret put S3_ACCESS_KEY_ID
+  //   npx wrangler secret put S3_SECRET_ACCESS_KEY
+}

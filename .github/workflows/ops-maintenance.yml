@@ -1,0 +1,72 @@
+name: Daily Maintenance (Cleanup & PG Backup)
+
+on:
+  schedule:
+    # 04:00 UTC+8 (Taipei / Singapore / Beijing) daily
+    - cron: "0 20 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: spotway-daily-maintenance
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    name: Purge orphan media, expired sessions & place cache
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+
+      - name: Run spotway-server -mode=cleanup
+        working-directory: backend
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          S3_ENDPOINT: ${{ secrets.S3_ENDPOINT }}
+          S3_PUBLIC_ENDPOINT: https://spotway.app/media
+          S3_USE_PATH_STYLE: "true"
+          S3_REGION: auto
+          S3_BUCKET: spotway-media
+          S3_ACCESS_KEY_ID: ${{ secrets.S3_ACCESS_KEY_ID }}
+          S3_SECRET_ACCESS_KEY: ${{ secrets.S3_SECRET_ACCESS_KEY }}
+        run: go run ./cmd/server -mode=cleanup
+
+  backup-postgres:
+    name: Daily pg_dump backup to Cloudflare R2
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Install PostgreSQL 18 client
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y -qq postgresql-client-18
+
+      - name: Dump Neon PostgreSQL and upload compressed snapshot to R2
+        env:
+          # Prefer Neon DIRECT (non-pooler) connection string for pg_dump; falls back to DATABASE_URL
+          BACKUP_DB_URL: ${{ secrets.DATABASE_DIRECT_URL || secrets.DATABASE_URL }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_BACKUP_ACCESS_KEY_ID || secrets.S3_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_BACKUP_SECRET_ACCESS_KEY || secrets.S3_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+          S3_ENDPOINT: ${{ secrets.S3_ENDPOINT }}
+          R2_BACKUP_BUCKET: ${{ secrets.R2_BACKUP_BUCKET || 'spotway-backups' }}
+        run: |
+          set -euo pipefail
+          STAMP="$(date -u +%Y-%m-%d)"
+          OUT_FILE="/tmp/spotway-${STAMP}.sql.gz"
+          pg_dump --no-owner --no-acl "${BACKUP_DB_URL}" | gzip -9 > "${OUT_FILE}"
+          ls -lh "${OUT_FILE}"
+          aws s3 cp "${OUT_FILE}" "s3://${R2_BACKUP_BUCKET}/pg-backups/spotway-${STAMP}.sql.gz" \
+            --endpoint-url "${S3_ENDPOINT}"
+          rm -f "${OUT_FILE}"

@@ -1,0 +1,48 @@
+# SpotWay Go backend — Fly.io Singapore template (copy to backend/fly.toml locally)
+#
+# First-time setup from backend/:
+#   cp fly.toml.example fly.toml
+#   # Edit `app` in fly.toml to a unique name with a random suffix (e.g. spotway-api-x8k2)
+#   # backend/fly.toml is gitignored so your real Fly origin hostname is not leaked in public repos.
+#   fly apps create <your-unique-app-name>
+#   fly deploy --ha=false   # ALWAYS pass --ha=false on Free Plan to keep 1 machine
+#
+# Why this stays $0/mo on Fly.io Free Plan ($5/mo waiver):
+# - 1x shared-cpu-1x / 512mb in `sin` with `auto_stop_machines = "suspend"` (~200-400ms wake)
+# - Typical <100 user load uses ~$0.8-$1.5/mo, safely below the $5.00 waiver cliff
+# - No periodic HTTP check hitting /api/v1/health so Neon Free (100 CU-h/mo) sleeps when idle
+
+app = "spotway-api-REPLACE_ME"
+primary_region = "sin"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  HTTP_ADDR = ":8080"
+  PG_POOL_MAX_CONNS = "5"
+  COOKIE_SECURE = "true"
+  APP_BASE_URL = "https://spotway.app"
+  FRONTEND_BASE_URL = "https://spotway.app"
+  CORS_ALLOWED_ORIGIN = "https://spotway.app"
+  S3_REGION = "auto"
+  S3_BUCKET = "spotway-media"
+  S3_USE_PATH_STYLE = "true"
+  S3_PUBLIC_ENDPOINT = "https://spotway.app/media"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "suspend"
+  auto_start_machines = true
+  min_machines_running = 0
+  processes = ["app"]
+
+  [http_service.concurrency]
+    type = "requests"
+    hard_limit = 100
+    soft_limit = 80
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"
