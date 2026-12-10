@@ -50,6 +50,25 @@ jobs:
           sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
           sudo apt-get install -y -qq postgresql-client-18
 
+      - name: Check Neon PostgreSQL storage usage (alert >= 800 MB)
+        env:
+          BACKUP_DB_URL: ${{ secrets.DATABASE_DIRECT_URL || secrets.DATABASE_URL }}
+          FEISHU_ALERT_WEBHOOK: ${{ secrets.FEISHU_ALERT_WEBHOOK }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          DB_BYTES="$(psql "${BACKUP_DB_URL}" -tA -c "SELECT pg_database_size(current_database());" | tr -d '[:space:]')"
+          DB_MB="$(awk -v b="${DB_BYTES}" 'BEGIN { printf "%.1f", b / 1000000 }')"
+          echo "Neon PostgreSQL database size: ${DB_MB} MB (${DB_BYTES} bytes)"
+          if [ "${DB_BYTES}" -ge 800000000 ]; then
+            echo "::warning::Neon PostgreSQL size ${DB_MB} MB reached 800 MB warning threshold (Free Plan limit: 1 GB)"
+            if [ -n "${FEISHU_ALERT_WEBHOOK}" ]; then
+              MSG="$(printf '[SpotWay 系统预警] Neon PostgreSQL 容量告警\n当前大小：%s MB（免费上限 1 GB / 预警线 800 MB）\n建议尽快清理历史数据，避免写满 1 GB 后写入报错。\n日志：%s' "${DB_MB}" "${RUN_URL}")"
+              PAYLOAD="$(jq -n --arg text "${MSG}" '{msg_type:"text",content:{text:$text}}')"
+              curl -fsS -X POST -H "Content-Type: application/json" -d "${PAYLOAD}" "${FEISHU_ALERT_WEBHOOK}" >/dev/null || echo "::warning::Failed to send Neon storage warning to Feishu"
+            fi
+          fi
+
       - name: Dump Neon PostgreSQL and upload compressed snapshot to R2
         env:
           # Prefer Neon DIRECT (non-pooler) connection string for pg_dump; falls back to DATABASE_URL
@@ -70,3 +89,52 @@ jobs:
           aws s3 cp "${OUT_FILE}" "s3://${R2_BACKUP_BUCKET}/pg-backups/spotway-${STAMP}.sql.gz" \
             --endpoint-url "${S3_ENDPOINT}"
           rm -f "${OUT_FILE}"
+
+      - name: Daily end-to-end health check (CF Edge -> Fly.io -> Neon)
+        run: |
+          set -euo pipefail
+          HEADERS_FILE="/tmp/health_headers.txt"
+          BODY_FILE="/tmp/health_body.txt"
+          HTTP_CODE="$(curl -sS --max-time 15 --retry 1 --retry-delay 5 \
+            -D "${HEADERS_FILE}" -o "${BODY_FILE}" -w "%{http_code}" \
+            "https://spotway.app/api/v1/health")"
+          echo "Health endpoint HTTP status: ${HTTP_CODE}"
+          if [ "${HTTP_CODE}" = "200" ]; then
+            if jq -e '.code == 0 and .data.status == "ok" and .data.database == "ok"' "${BODY_FILE}" >/dev/null 2>&1; then
+              echo "End-to-end health check passed."
+              exit 0
+            fi
+            echo "Unexpected health payload: $(cat "${BODY_FILE}")"
+            exit 1
+          fi
+          if [ "${HTTP_CODE}" = "403" ] && grep -qi "^cf-mitigated:.*challenge" "${HEADERS_FILE}"; then
+            echo "::warning::Cloudflare Bot Fight Mode challenged the GitHub runner IP on /api/v1/health; skipping false alarm."
+            exit 0
+          fi
+          echo "Health check failed (HTTP ${HTTP_CODE}): $(head -c 500 "${BODY_FILE}")"
+          exit 1
+
+  notify-failure:
+    name: Send Feishu alert on maintenance failure
+    needs: [cleanup, backup-postgres]
+    if: ${{ failure() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Notify Feishu bot
+        env:
+          FEISHU_ALERT_WEBHOOK: ${{ secrets.FEISHU_ALERT_WEBHOOK }}
+          CLEANUP_RESULT: ${{ needs.cleanup.result }}
+          BACKUP_RESULT: ${{ needs.backup-postgres.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          if [ -z "${FEISHU_ALERT_WEBHOOK}" ]; then
+            echo "::warning::FEISHU_ALERT_WEBHOOK secret is not set; skipping Feishu failure notification."
+            exit 0
+          fi
+          TS_CST="$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S UTC+8')"
+          MSG="$(printf '[SpotWay 系统告警] 每日运维/巡检任务失败\n时间：%s\n- cleanup：%s\n- backup-postgres（含容量与健康体检）：%s\n排查日志：%s' "${TS_CST}" "${CLEANUP_RESULT}" "${BACKUP_RESULT}" "${RUN_URL}")"
+          PAYLOAD="$(jq -n --arg text "${MSG}" '{msg_type:"text",content:{text:$text}}')"
+          RESP="$(curl -fsS -X POST -H "Content-Type: application/json" -d "${PAYLOAD}" "${FEISHU_ALERT_WEBHOOK}")"
+          echo "${RESP}" | jq -e '.code == 0 or .StatusCode == 0' >/dev/null
