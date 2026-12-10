@@ -1,0 +1,9 @@
+.git
+.env
+.env.*
+bin/
+tmp/
+*.out
+*.test
+coverage.out
+.DS_Store

@@ -19,6 +19,7 @@ type Config struct {
 	GitHubOAuthBaseURL   string
 	GitHubAPIBaseURL     string
 	OAuthStateSecret     string
+	EdgeSharedSecret     string
 	CookieSecure         bool
 	S3Endpoint           string
 	S3PublicEndpoint     string
@@ -46,6 +47,7 @@ func Load() Config {
 		GitHubOAuthBaseURL:   strings.TrimRight(envOrDefault("GITHUB_OAUTH_BASE_URL", "https://github.com"), "/"),
 		GitHubAPIBaseURL:     strings.TrimRight(envOrDefault("GITHUB_API_BASE_URL", "https://api.github.com"), "/"),
 		OAuthStateSecret:     strings.TrimSpace(os.Getenv("OAUTH_STATE_SECRET")),
+		EdgeSharedSecret:     strings.TrimSpace(os.Getenv("EDGE_SHARED_SECRET")),
 		CookieSecure:         envBoolOrDefault("COOKIE_SECURE", false),
 		S3Endpoint:           strings.TrimRight(strings.TrimSpace(os.Getenv("S3_ENDPOINT")), "/"),
 		S3PublicEndpoint:     strings.TrimRight(strings.TrimSpace(os.Getenv("S3_PUBLIC_ENDPOINT")), "/"),
