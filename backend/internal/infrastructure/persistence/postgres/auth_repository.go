@@ -60,7 +60,9 @@ func (r *AuthRepository) UpsertUserByOAuthIdentityWithDefaultTrip(
 		// Identity found: update display_name, avatar_url and identity snapshot without splitting users.
 		err = tx.QueryRow(ctx, `
 			UPDATE users
-			SET display_name = $2, avatar_url = $3, updated_at = $4
+			SET display_name = $2,
+			    avatar_url   = CASE WHEN $3 <> '' THEN $3 ELSE users.avatar_url END,
+			    updated_at   = $4
 			WHERE id = $1
 			RETURNING id, email, display_name, avatar_url, created_at, updated_at, activated_at
 		`, userID, candidate.DisplayName(), candidate.AvatarURL(), now).Scan(
@@ -83,7 +85,7 @@ func (r *AuthRepository) UpsertUserByOAuthIdentityWithDefaultTrip(
 			VALUES ($1, $2, $3, $4, $5, $5)
 			ON CONFLICT (email) DO UPDATE
 			SET display_name = EXCLUDED.display_name,
-			    avatar_url   = EXCLUDED.avatar_url,
+			    avatar_url   = CASE WHEN EXCLUDED.avatar_url <> '' THEN EXCLUDED.avatar_url ELSE users.avatar_url END,
 			    updated_at   = EXCLUDED.updated_at
 			RETURNING id, email, display_name, avatar_url, created_at, updated_at, activated_at
 		`, candidate.ID(), candidate.Email().String(), candidate.DisplayName(), candidate.AvatarURL(), now).Scan(

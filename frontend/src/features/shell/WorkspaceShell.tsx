@@ -42,6 +42,7 @@ import {
   generateUUIDv7,
   spotwayApi,
   type AuthUserDTO,
+  type OAuthProvider,
   type PatchItemPayload,
   type TripItemDTO,
   type UpdateTripPayload,
@@ -63,10 +64,16 @@ import {
   type WorkspaceUser,
 } from "./AppTopBar";
 import { AuthSplitShell } from "../auth/AuthSplitShell";
+import { AuthBootLoading } from "../auth/AuthBootLoading";
 import { AuthErrorView } from "../auth/AuthErrorView";
 import { LoginView } from "../auth/LoginView";
+import { OAuthErrorPill } from "../auth/OAuthErrorPill";
 import { WaitlistView } from "../auth/WaitlistView";
-import { OAUTH_ERROR_COPY } from "../auth/showcaseData";
+import {
+  BOOTSTRAP_ERROR_STATES,
+  resolveOAuthErrorNotice,
+  type BootstrapErrorState,
+} from "../auth/showcaseData";
 import { TripEditModal } from "./TripEditModal";
 import { ConfirmDialog, type ConfirmRequest } from "./ConfirmDialog";
 import { UndoToastBar, type ToastMessage } from "./UndoToastBar";
@@ -103,14 +110,24 @@ export interface WorkspaceShellProps {
   onNavigate?: (url: string) => void;
 }
 
-function formatBootstrapError(err: unknown): string {
+function formatBootstrapError(err: unknown): BootstrapErrorState {
   if (err instanceof ApiError) {
     if (err.code === API_ERROR_CODES.INTERNAL_ERROR || err.httpStatus >= 500) {
-      return "服务暂时不可用，未能获取账号状态，请稍后重试。";
+      return BOOTSTRAP_ERROR_STATES.service;
     }
-    return "请求异常，未能获取账号状态，请稍后重试。";
+    return BOOTSTRAP_ERROR_STATES.request;
   }
-  return "网络连接异常，未能获取账号状态。";
+  return BOOTSTRAP_ERROR_STATES.network;
+}
+
+function stripOAuthErrorQueryParam(): void {
+  if (typeof window === "undefined") return;
+  const params = new URLSearchParams(window.location.search);
+  if (!params.has("error")) return;
+  params.delete("error");
+  const nextSearch = params.toString();
+  const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ""}${window.location.hash}`;
+  window.history.replaceState(window.history.state, "", nextUrl);
 }
 
 function authUserToWorkspaceUser(dto: AuthUserDTO): WorkspaceUser {
@@ -158,9 +175,10 @@ const WorkspaceShellInner: React.FC<WorkspaceShellProps> = ({
   onNavigate,
 }) => {
   const [authState, setAuthState] = useState<AuthState>("loading");
-  const [loadError, setLoadError] = useState<string | null>(null);
-  const [oauthBanner, setOauthBanner] = useState<string | null>(null);
-  const [oauthSubmitting, setOauthSubmitting] = useState(false);
+  const [loadError, setLoadError] = useState<BootstrapErrorState | null>(null);
+  const [oauthErrorKey, setOauthErrorKey] = useState<string | null>(null);
+  const [submittingProvider, setSubmittingProvider] =
+    useState<OAuthProvider | null>(null);
   const [retryingAuth, setRetryingAuth] = useState(false);
   const [signingOutWaitlist, setSigningOutWaitlist] = useState(false);
   const [currentUser, setCurrentUser] = useState<WorkspaceUser | null>(null);
@@ -210,10 +228,33 @@ const WorkspaceShellInner: React.FC<WorkspaceShellProps> = ({
   useEffect(() => {
     if (typeof window === "undefined") return;
     const params = new URLSearchParams(window.location.search);
-    const errKey = params.get("error");
+    const errKey = params.get("error")?.trim();
     if (errKey) {
-      setOauthBanner(OAUTH_ERROR_COPY[errKey] ?? "登录失败，请重试");
+      setOauthErrorKey(errKey);
     }
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const handlePageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) {
+        setSubmittingProvider(null);
+      }
+    };
+    window.addEventListener("pageshow", handlePageShow);
+    return () => {
+      window.removeEventListener("pageshow", handlePageShow);
+    };
+  }, []);
+
+  const oauthNotice = useMemo(
+    () => resolveOAuthErrorNotice(oauthErrorKey),
+    [oauthErrorKey],
+  );
+
+  const handleDismissOAuthError = useCallback(() => {
+    setOauthErrorKey(null);
+    stripOAuthErrorQueryParam();
   }, []);
 
   const pushToast = useCallback((msg: Omit<ToastMessage, "id">) => {
@@ -331,17 +372,31 @@ const WorkspaceShellInner: React.FC<WorkspaceShellProps> = ({
     void bootstrap();
   }, [bootstrap]);
 
-  const handleGitHubLogin = useCallback(() => {
-    setOauthSubmitting(true);
-    const loginUrl = spotwayApi.getGitHubLoginUrl("/");
-    if (onNavigate) {
-      onNavigate(loginUrl);
-      return;
-    }
-    if (typeof window !== "undefined") {
-      window.location.assign(loginUrl);
-    }
-  }, [onNavigate]);
+  const handleOAuthLogin = useCallback(
+    (provider: OAuthProvider) => {
+      handleDismissOAuthError();
+      setSubmittingProvider(provider);
+      const loginUrl = spotwayApi.getOAuthLoginUrl(provider, "/");
+      if (onNavigate) {
+        onNavigate(loginUrl);
+        return;
+      }
+      if (typeof window !== "undefined") {
+        window.location.assign(loginUrl);
+      }
+    },
+    [handleDismissOAuthError, onNavigate],
+  );
+
+  const handleGitHubLogin = useCallback(
+    () => handleOAuthLogin("github"),
+    [handleOAuthLogin],
+  );
+
+  const handleGiteeLogin = useCallback(
+    () => handleOAuthLogin("gitee"),
+    [handleOAuthLogin],
+  );
 
   const handleRedeemInviteCode = useCallback(
     async (
@@ -353,7 +408,7 @@ const WorkspaceShellInner: React.FC<WorkspaceShellProps> = ({
         if (err instanceof ApiError) {
           if (err.isUnauthorized()) {
             resetClientSessionState();
-            setOauthSubmitting(false);
+            setSubmittingProvider(null);
             setAuthState("unauthenticated");
             pushToast({ title: "登录状态已失效，请重新登录", tone: "error" });
             return { ok: false, message: "登录状态已失效，请重新登录" };
@@ -386,7 +441,7 @@ const WorkspaceShellInner: React.FC<WorkspaceShellProps> = ({
         } catch (err) {
           if (err instanceof ApiError && err.isUnauthorized()) {
             resetClientSessionState();
-            setOauthSubmitting(false);
+            setSubmittingProvider(null);
             setAuthState("unauthenticated");
             pushToast({ title: "登录状态已失效，请重新登录", tone: "error" });
             return;
@@ -409,7 +464,7 @@ const WorkspaceShellInner: React.FC<WorkspaceShellProps> = ({
         // Complete local sign-out even if the session was already cleared server-side
       } finally {
         resetClientSessionState();
-        setOauthSubmitting(false);
+        setSubmittingProvider(null);
         setSigningOutWaitlist(false);
         setAuthState("unauthenticated");
         pushToast({ title: "已退出登录", tone: "normal" });
@@ -422,7 +477,7 @@ const WorkspaceShellInner: React.FC<WorkspaceShellProps> = ({
       if (err instanceof ApiError) {
         if (err.isUnauthorized()) {
           resetClientSessionState();
-          setOauthSubmitting(false);
+          setSubmittingProvider(null);
           setAuthState("unauthenticated");
           pushToast({ title: "登录状态已失效，请重新登录", tone: "error" });
           return;
@@ -638,6 +693,7 @@ const WorkspaceShellInner: React.FC<WorkspaceShellProps> = ({
             // Even if session was already cleared server-side, complete local sign-out
           }
           resetClientSessionState();
+          setSubmittingProvider(null);
           setAuthState("unauthenticated");
           pushToast({ title: "已退出登录", tone: "normal" });
         })();
@@ -1834,11 +1890,7 @@ const WorkspaceShellInner: React.FC<WorkspaceShellProps> = ({
   );
 
   if (authState === "loading") {
-    return (
-      <div className="sw-boot-loading" role="status" aria-live="polite">
-        加载中…
-      </div>
-    );
+    return <AuthBootLoading />;
   }
 
   if (
@@ -1856,12 +1908,27 @@ const WorkspaceShellInner: React.FC<WorkspaceShellProps> = ({
           ? "waitlisted"
           : "login";
 
+    const activeBootstrapError = loadError ?? BOOTSTRAP_ERROR_STATES.network;
+
+    const stageNotice =
+      authState === "unauthenticated" && activeViewKey === "login" ? (
+        <OAuthErrorPill
+          notice={oauthNotice}
+          onDismiss={handleDismissOAuthError}
+        />
+      ) : activeViewKey === "error" ? (
+        <OAuthErrorPill
+          notice={retryingAuth ? null : activeBootstrapError.notice}
+        />
+      ) : undefined;
+
     return (
       <>
-        <AuthSplitShell viewKey={activeViewKey}>
+        <AuthSplitShell viewKey={activeViewKey} stageNotice={stageNotice}>
           {activeViewKey === "error" ? (
             <AuthErrorView
-              message={loadError ?? "网络连接异常，未能获取账号状态。"}
+              kind={activeBootstrapError.kind}
+              subtitle={activeBootstrapError.subtitle}
               retrying={retryingAuth}
               onRetry={() => void bootstrap(true)}
             />
@@ -1878,9 +1945,9 @@ const WorkspaceShellInner: React.FC<WorkspaceShellProps> = ({
             />
           ) : (
             <LoginView
-              oauthError={oauthBanner}
-              submitting={oauthSubmitting}
+              submittingProvider={submittingProvider}
               onGitHubLogin={handleGitHubLogin}
+              onGiteeLogin={handleGiteeLogin}
             />
           )}
         </AuthSplitShell>

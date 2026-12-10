@@ -454,12 +454,9 @@ textarea::placeholder {
 
 /* Shared Role Text Classes */
 .sw-boot-loading {
-  min-height: 100vh;
+  min-height: 100dvh;
   display: grid;
   place-items: center;
-  font-size: var(--text-body);
-  font-weight: var(--weight-medium);
-  color: var(--app-ink-subtle, #3F3F46);
 }
 
 
@@ -22467,6 +22464,25 @@ button.sw-lp-place-card-icon:focus-visible {
   animation: sw-dash-crawl 22s linear infinite;
 }
 
+/* Scoped tokens for AuthSplitShell (leaves workspace .dark #151515 untouched) */
+.sw-auth-shell {
+  --pill-notice-bg: #18181B;
+  --pill-notice-border: rgba(255, 255, 255, 0.1);
+  --pill-notice-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  --pill-notice-shadow:
+    0 16px 36px -10px rgba(24, 24, 27, 0.34),
+    0 4px 12px -2px rgba(24, 24, 27, 0.16);
+  --pill-notice-title: #FAFAFA;
+  --pill-notice-desc: rgba(250, 250, 250, 0.68);
+  --pill-notice-dot: rgba(250, 250, 250, 0.28);
+  --pill-notice-sep: rgba(255, 255, 255, 0.12);
+  --pill-notice-icon-bg: rgba(255, 118, 104, 0.16);
+  --pill-notice-icon-fg: #FF7668;
+  --pill-notice-close: rgba(250, 250, 250, 0.52);
+  --pill-notice-close-hover-bg: rgba(255, 255, 255, 0.1);
+  --pill-notice-close-hover-fg: #FFFFFF;
+}
+
 /* Scoped obsidian ground for AuthSplitShell dark mode (leaves workspace .dark #151515 untouched) */
 .dark .sw-auth-shell {
   --background: #0B0C0F;
@@ -22491,6 +22507,14 @@ button.sw-lp-place-card-icon:focus-visible {
   --glass-border: rgb(255 255 255 / 0.1);
   --ring: rgb(255 255 255 / 0.24);
   --tw-ring-offset-color: var(--background);
+  --pill-notice-bg: #1B1E27;
+  --pill-notice-border: rgba(255, 255, 255, 0.13);
+  --pill-notice-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.09);
+  --pill-notice-shadow:
+    0 20px 44px -12px rgba(0, 0, 0, 0.78),
+    0 4px 12px rgba(0, 0, 0, 0.4);
+  --pill-notice-icon-bg: rgba(255, 118, 104, 0.16);
+  --pill-notice-icon-fg: #FF7B6D;
 }
 
 .sw-auth-shell ::selection {
@@ -22498,10 +22522,402 @@ button.sw-lp-place-card-icon:focus-visible {
   color: var(--foreground);
 }
 
+.sw-pill-notice {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 42px;
+  padding: 7px 8px 7px 9px;
+  border-radius: 9999px;
+  background-color: var(--pill-notice-bg);
+  border: 1px solid var(--pill-notice-border);
+  box-shadow: var(--pill-notice-highlight), var(--pill-notice-shadow);
+  color: var(--pill-notice-title);
+}
+
+.sw-pill-notice--persistent {
+  padding-right: 16px;
+}
+
+.sw-pill-notice ::selection,
+.sw-pill-notice::selection {
+  background: rgba(255, 255, 255, 0.28);
+  color: #FFFFFF;
+}
+
+.sw-pill-notice-badge {
+  width: 26px;
+  height: 26px;
+  border-radius: 9999px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background-color: var(--pill-notice-icon-bg);
+  color: var(--pill-notice-icon-fg);
+}
+
+.sw-pill-notice-copy {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 2px 7px;
+  min-width: 0;
+  line-height: 1.35;
+  padding-right: 2px;
+}
+
+.sw-pill-notice-title {
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--pill-notice-title);
+  white-space: nowrap;
+}
+
+.sw-pill-notice-dot {
+  font-size: 12px;
+  color: var(--pill-notice-dot);
+  user-select: none;
+}
+
+.sw-pill-notice-desc {
+  font-size: 12.5px;
+  font-weight: 400;
+  color: var(--pill-notice-desc);
+  white-space: nowrap;
+}
+
+.sw-pill-notice-sep {
+  width: 1px;
+  height: 15px;
+  background-color: var(--pill-notice-sep);
+  flex-shrink: 0;
+}
+
+.sw-pill-notice-close {
+  appearance: none;
+  width: 26px;
+  height: 26px;
+  border-radius: 9999px;
+  border: none;
+  background: transparent;
+  color: var(--pill-notice-close);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition:
+    background-color 140ms var(--ease-out),
+    color 140ms var(--ease-out);
+}
+
+.sw-pill-notice-close:hover {
+  background-color: var(--pill-notice-close-hover-bg);
+  color: var(--pill-notice-close-hover-fg);
+}
+
+.sw-pill-notice-close:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.35);
+}
+
+@media (max-width: 520px) {
+  .sw-pill-notice {
+    border-radius: 16px;
+    padding: 10px 10px 10px 12px;
+  }
+  .sw-pill-notice--persistent {
+    padding-right: 14px;
+  }
+  .sw-pill-notice-dot {
+    display: none;
+  }
+  .sw-pill-notice-desc {
+    white-space: normal;
+  }
+}
+
+/* Branded AuthBootLoading & AuthErrorView emblem motion (2.2s phase-locked pin tap) */
+@keyframes sw-boot-pin-hop {
+  0%,
+  74%,
+  100% {
+    transform: translateY(0px) scale(1, 1) rotate(0deg);
+  }
+  10% {
+    transform: translateY(1.5px) scale(1.04, 0.96) rotate(0deg);
+  }
+  34% {
+    transform: translateY(-14px) scale(0.97, 1.03) rotate(-3.5deg);
+  }
+  52% {
+    transform: translateY(2px) scale(1.05, 0.95) rotate(1deg);
+  }
+  63% {
+    transform: translateY(-1.8px) scale(0.99, 1.01) rotate(-0.4deg);
+  }
+}
+
+@keyframes sw-boot-shadow-sync {
+  0%,
+  74%,
+  100% {
+    transform: scale(1, 1);
+    opacity: 0.9;
+  }
+  10% {
+    transform: scale(1.08, 1.04);
+    opacity: 1;
+  }
+  34% {
+    transform: scale(0.62, 0.72);
+    opacity: 0.36;
+  }
+  52% {
+    transform: scale(1.14, 1.08);
+    opacity: 1;
+  }
+  63% {
+    transform: scale(0.94, 0.96);
+    opacity: 0.82;
+  }
+}
+
+@keyframes sw-boot-ripple-wave {
+  0%,
+  49% {
+    transform: scale(0.28);
+    opacity: 0;
+  }
+  53% {
+    transform: scale(0.42);
+    opacity: 0.82;
+  }
+  96%,
+  100% {
+    transform: scale(1.78);
+    opacity: 0;
+  }
+}
+
+@keyframes sw-boot-core-pulse {
+  0%,
+  48%,
+  80%,
+  100% {
+    transform: scale(1);
+  }
+  58% {
+    transform: scale(1.16);
+  }
+}
+
+@keyframes sw-boot-core-calm {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.56;
+  }
+}
+
+@keyframes sw-boot-route-sweep {
+  0% {
+    stroke-dashoffset: 38;
+    opacity: 0.25;
+  }
+  14% {
+    opacity: 1;
+  }
+  82% {
+    opacity: 1;
+  }
+  100% {
+    stroke-dashoffset: -104;
+    opacity: 0.2;
+  }
+}
+
+@keyframes sw-boot-wp-glow {
+  0%,
+  100% {
+    fill: #d4d4d8;
+    transform: scale(1);
+  }
+  18% {
+    fill: #e85d3f;
+    transform: scale(1.32);
+  }
+  42% {
+    fill: #e85d3f;
+    transform: scale(1);
+  }
+  62% {
+    fill: #d4d4d8;
+    transform: scale(1);
+  }
+}
+
+@keyframes sw-boot-wp-glow-dark {
+  0%,
+  100% {
+    fill: #52525b;
+    transform: scale(1);
+  }
+  18% {
+    fill: #e85d3f;
+    transform: scale(1.32);
+  }
+  42% {
+    fill: #e85d3f;
+    transform: scale(1);
+  }
+  62% {
+    fill: #52525b;
+    transform: scale(1);
+  }
+}
+
+@keyframes sw-boot-wp-ring-bloom {
+  0%,
+  100% {
+    transform: scale(0.5);
+    opacity: 0;
+  }
+  16% {
+    transform: scale(0.85);
+    opacity: 0.72;
+  }
+  48% {
+    transform: scale(1.65);
+    opacity: 0;
+  }
+}
+
+@keyframes sw-error-emblem-ripple {
+  0% {
+    transform: scale(0.96);
+    opacity: 0.75;
+  }
+  100% {
+    transform: scale(1.24);
+    opacity: 0;
+  }
+}
+
+.sw-boot-compass {
+  animation: sw-compass-rotate 42s linear infinite;
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+.sw-boot-pin {
+  animation: sw-boot-pin-hop 2.2s cubic-bezier(0.32, 0.72, 0, 1) infinite;
+  transform-box: fill-box;
+  transform-origin: 50% 100%;
+}
+
+.sw-boot-shadow {
+  animation: sw-boot-shadow-sync 2.2s cubic-bezier(0.32, 0.72, 0, 1) infinite;
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+.sw-boot-ripple {
+  opacity: 0;
+  animation: sw-boot-ripple-wave 2.2s cubic-bezier(0.16, 1, 0.3, 1) infinite both;
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+.sw-boot-ripple--2 {
+  animation-delay: 0.16s;
+}
+
+.sw-boot-core-dot {
+  animation: sw-boot-core-pulse 2.2s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+.sw-boot-route-trace {
+  stroke-dasharray: 38 100;
+  stroke-dashoffset: 38;
+  animation: sw-boot-route-sweep 2.2s cubic-bezier(0.42, 0, 0.58, 1) infinite both;
+}
+
+.sw-boot-wp-dot {
+  fill: #d4d4d8;
+  animation: sw-boot-wp-glow 2.2s ease-out infinite both;
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+.dark .sw-boot-wp-dot {
+  fill: #52525b;
+  animation-name: sw-boot-wp-glow-dark;
+}
+
+.sw-boot-wp-ring {
+  opacity: 0;
+  animation: sw-boot-wp-ring-bloom 2.2s cubic-bezier(0.16, 1, 0.3, 1) infinite both;
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+.sw-boot-wp--1 {
+  animation-delay: 0.12s;
+}
+
+.sw-boot-wp--2 {
+  animation-delay: 0.74s;
+}
+
+.sw-boot-wp--3 {
+  animation-delay: 1.36s;
+}
+
+.sw-error-emblem-ping {
+  animation: sw-error-emblem-ripple 1.25s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .sw-compass-spin,
   .sw-dash-flow,
-  .sw-dash-flow-slow {
+  .sw-dash-flow-slow,
+  .sw-boot-compass,
+  .sw-boot-pin,
+  .sw-boot-shadow,
+  .sw-boot-ripple,
+  .sw-boot-route-trace,
+  .sw-boot-wp-dot,
+  .sw-boot-wp-ring,
+  .sw-error-emblem-ping {
     animation: none;
+  }
+
+  .sw-boot-ripple,
+  .sw-boot-wp-ring {
+    opacity: 0;
+  }
+
+  .sw-boot-core-dot {
+    animation: sw-boot-core-calm 2.6s ease-in-out infinite;
+  }
+
+  .sw-boot-route-trace {
+    stroke-dasharray: none;
+    stroke-dashoffset: 0;
+    opacity: 0.65;
+  }
+
+  .sw-boot-wp-dot.sw-boot-wp--2,
+  .dark .sw-boot-wp-dot.sw-boot-wp--2 {
+    fill: #e85d3f;
+    animation: sw-boot-core-calm 2.6s ease-in-out infinite;
   }
 }

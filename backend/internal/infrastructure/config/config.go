@@ -18,6 +18,10 @@ type Config struct {
 	GitHubClientSecret   string
 	GitHubOAuthBaseURL   string
 	GitHubAPIBaseURL     string
+	GiteeClientID        string
+	GiteeClientSecret    string
+	GiteeOAuthBaseURL    string
+	GiteeAPIBaseURL      string
 	OAuthStateSecret     string
 	EdgeSharedSecret     string
 	CookieSecure         bool
@@ -46,6 +50,10 @@ func Load() Config {
 		GitHubClientSecret:   strings.TrimSpace(os.Getenv("GITHUB_CLIENT_SECRET")),
 		GitHubOAuthBaseURL:   strings.TrimRight(envOrDefault("GITHUB_OAUTH_BASE_URL", "https://github.com"), "/"),
 		GitHubAPIBaseURL:     strings.TrimRight(envOrDefault("GITHUB_API_BASE_URL", "https://api.github.com"), "/"),
+		GiteeClientID:        strings.TrimSpace(os.Getenv("GITEE_CLIENT_ID")),
+		GiteeClientSecret:    strings.TrimSpace(os.Getenv("GITEE_CLIENT_SECRET")),
+		GiteeOAuthBaseURL:    strings.TrimRight(envOrDefault("GITEE_OAUTH_BASE_URL", "https://gitee.com"), "/"),
+		GiteeAPIBaseURL:      strings.TrimRight(envOrDefault("GITEE_API_BASE_URL", "https://gitee.com/api/v5"), "/"),
 		OAuthStateSecret:     strings.TrimSpace(os.Getenv("OAUTH_STATE_SECRET")),
 		EdgeSharedSecret:     strings.TrimSpace(os.Getenv("EDGE_SHARED_SECRET")),
 		CookieSecure:         envBoolOrDefault("COOKIE_SECURE", false),
@@ -76,9 +84,19 @@ func (c Config) Validate() error {
 	if strings.TrimSpace(c.S3Region) == "" || strings.TrimSpace(c.S3Bucket) == "" {
 		return errors.New("S3_REGION and S3_BUCKET are required")
 	}
+	hasGitHubID := strings.TrimSpace(c.GitHubClientID) != ""
+	hasGitHubSecret := strings.TrimSpace(c.GitHubClientSecret) != ""
+	if hasGitHubID != hasGitHubSecret {
+		return errors.New("GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET must be set together")
+	}
+	hasGiteeID := strings.TrimSpace(c.GiteeClientID) != ""
+	hasGiteeSecret := strings.TrimSpace(c.GiteeClientSecret) != ""
+	if hasGiteeID != hasGiteeSecret {
+		return errors.New("GITEE_CLIENT_ID and GITEE_CLIENT_SECRET must be set together")
+	}
 	if c.CookieSecure {
-		if strings.TrimSpace(c.GitHubClientID) == "" || strings.TrimSpace(c.GitHubClientSecret) == "" {
-			return errors.New("GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET are required when COOKIE_SECURE=true")
+		if !(hasGitHubID && hasGitHubSecret) && !(hasGiteeID && hasGiteeSecret) {
+			return errors.New("at least one complete OAuth provider (GitHub or Gitee) is required when COOKIE_SECURE=true")
 		}
 		if strings.TrimSpace(c.S3AccessKeyID) == "" || strings.TrimSpace(c.S3SecretAccessKey) == "" {
 			return errors.New("S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY are required when COOKIE_SECURE=true")

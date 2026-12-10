@@ -31,10 +31,12 @@ func NewRouter(deps RouterDeps) http.Handler {
 		mux.HandleFunc("GET /api/v1/health", deps.Health.Check)
 	}
 
-	// Auth (2 public OAuth endpoints + 3 session endpoints allowing waitlisted users)
+	// Auth (4 public OAuth endpoints + 3 session endpoints allowing waitlisted users)
 	if deps.Auth != nil {
 		mux.HandleFunc("GET /api/v1/auth/github/login", deps.Auth.GitHubLogin)
 		mux.HandleFunc("GET /api/v1/auth/github/callback", deps.Auth.GitHubCallback)
+		mux.HandleFunc("GET /api/v1/auth/gitee/login", deps.Auth.GiteeLogin)
+		mux.HandleFunc("GET /api/v1/auth/gitee/callback", deps.Auth.GiteeCallback)
 		mux.Handle("GET /api/v1/auth/me", deps.Auth.RequireSession(http.HandlerFunc(deps.Auth.Me)))
 		mux.Handle("POST /api/v1/auth/logout", deps.Auth.RequireSession(http.HandlerFunc(deps.Auth.Logout)))
 		mux.Handle("POST /api/v1/auth/invite/redeem", deps.Auth.RequireSession(inviteLimiter(http.HandlerFunc(deps.Auth.RedeemInvite))))

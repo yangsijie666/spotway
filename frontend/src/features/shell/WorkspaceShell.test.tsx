@@ -107,6 +107,7 @@ function makeSampleAggregate(): TripAggregateDTO {
 describe("WorkspaceShell (T10)", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+    window.history.replaceState(null, "", "/");
   });
 
   it("shows GitHub OAuth login gate when GET /auth/me returns 20001", async () => {
@@ -897,14 +898,44 @@ describe("WorkspaceShell (T10)", () => {
       await screen.findByRole("heading", { name: "暂时无法连接服务" }),
     ).toBeInTheDocument();
     const alert = screen.getByRole("alert");
+    expect(alert.closest(".sw-stage-notice-region")).not.toBeNull();
+    expect(alert).toHaveClass("sw-pill-notice--persistent");
     expect(alert.textContent).not.toMatch(/internal server error/i);
-    expect(alert).toHaveTextContent("服务暂时不可用，未能获取账号状态，请稍后重试。");
+    expect(alert).toHaveTextContent("服务暂时不可用");
+    expect(alert).toHaveTextContent("未能获取账号状态，请稍后重试");
+    expect(screen.queryByRole("button", { name: "关闭提示" })).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: "重新加载" }));
 
     expect(
       await screen.findByRole("button", { name: "账号：林屿" }),
     ).toBeInTheDocument();
+  });
+
+  it("shows floating network-error pill on offline fetch failure and branded boot loading while checking session", async () => {
+    let rejectPending!: (reason?: unknown) => void;
+    const pendingMe = new Promise<never>((_, reject) => {
+      rejectPending = reject;
+    });
+    vi.spyOn(spotwayApi, "getMe").mockReturnValueOnce(pendingMe);
+
+    render(<WorkspaceShell />);
+
+    // While session check is pending, branded SpotWay boot loading screen is visible
+    const bootStatus = screen.getByRole("status");
+    expect(bootStatus).toHaveTextContent("SpotWay");
+    expect(bootStatus).toHaveTextContent("标点旅行");
+    expect(bootStatus).toHaveTextContent("加载中…");
+
+    rejectPending(new TypeError("Failed to fetch"));
+
+    expect(
+      await screen.findByRole("heading", { name: "暂时无法连接服务" }),
+    ).toBeInTheDocument();
+    const alert = screen.getByRole("alert");
+    expect(alert.closest(".sw-stage-notice-region")).not.toBeNull();
+    expect(alert).toHaveTextContent("网络连接异常");
+    expect(alert).toHaveTextContent("未能获取账号状态");
   });
 
   it("falls back to WaitlistView if a workspace API returns 403/20005", async () => {
@@ -935,5 +966,150 @@ describe("WorkspaceShell (T10)", () => {
     expect(
       await screen.findByRole("heading", { name: "你已在排队名单中" }),
     ).toBeInTheDocument();
+  });
+
+  it("navigates to Gitee OAuth login, shows Gitee submitting state, and disables GitHub button", async () => {
+    vi.spyOn(spotwayApi, "getMe").mockRejectedValueOnce(
+      new ApiError(API_ERROR_CODES.UNAUTHORIZED, "unauthorized", 401),
+    );
+    const onNavigate = vi.fn();
+
+    render(<WorkspaceShell onNavigate={onNavigate} />);
+
+    const giteeBtn = await screen.findByRole("button", { name: "使用 Gitee 登录" });
+    const githubBtn = screen.getByRole("button", { name: "使用 GitHub 登录" });
+    fireEvent.click(giteeBtn);
+
+    expect(onNavigate).toHaveBeenCalledTimes(1);
+    expect(onNavigate).toHaveBeenCalledWith(
+      expect.stringContaining("/api/v1/auth/gitee/login?redirect=%2F"),
+    );
+    expect(
+      screen.getByRole("button", { name: "正在前往 Gitee 登录…" }),
+    ).toHaveAttribute("aria-busy", "true");
+    expect(githubBtn).toBeDisabled();
+  });
+
+  it("renders floating OAuthErrorPill for all 4 URL error keys and unknown fallback only in unauthenticated login state", async () => {
+    const cases: Array<[string, string, string]> = [
+      ["oauth_verified_email_required", "需要已验证邮箱", "请先完成邮箱验证后再登录"],
+      ["oauth_denied", "已取消登录授权", "可重新选择登录方式"],
+      ["oauth_state_invalid", "登录状态已失效", "请重新发起登录"],
+      ["oauth_upstream_failed", "登录服务暂不可用", "第三方平台响应异常，请稍后重试"],
+      ["unexpected_code", "登录未完成", "请尝试重新登录"],
+    ];
+
+    for (const [errorKey, title, desc] of cases) {
+      window.history.replaceState(null, "", `/?error=${errorKey}`);
+      vi.spyOn(spotwayApi, "getMe").mockRejectedValueOnce(
+        new ApiError(API_ERROR_CODES.UNAUTHORIZED, "unauthorized", 401),
+      );
+      const { unmount } = render(<WorkspaceShell />);
+      const alert = await screen.findByRole("alert");
+      expect(alert).toHaveTextContent(title);
+      expect(alert).toHaveTextContent(desc);
+      expect(alert.closest(".sw-stage-notice-region")).not.toBeNull();
+      unmount();
+    }
+
+    // Must NOT show OAuthErrorPill when user is waitlisted even if URL has ?error=
+    window.history.replaceState(null, "", "/?error=oauth_denied");
+    vi.spyOn(spotwayApi, "getMe").mockResolvedValueOnce({
+      id: "u_wait",
+      display_name: "林屿",
+      email: "wait@spotway.app",
+      avatar_url: "",
+      access_status: "waitlisted",
+    });
+    render(<WorkspaceShell />);
+    await screen.findByRole("heading", { name: "你已在排队名单中" });
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("strips only the error query param on dismiss (preserving other params & hash) and clears error before starting login", async () => {
+    window.history.replaceState(
+      null,
+      "",
+      "/?from=invite&error=oauth_verified_email_required#hero",
+    );
+    vi.spyOn(spotwayApi, "getMe").mockRejectedValueOnce(
+      new ApiError(API_ERROR_CODES.UNAUTHORIZED, "unauthorized", 401),
+    );
+    const { unmount } = render(<WorkspaceShell />);
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("需要已验证邮箱");
+    fireEvent.click(screen.getByRole("button", { name: "关闭提示" }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole("alert")).toBeNull();
+    });
+    expect(window.location.search).toBe("?from=invite");
+    expect(window.location.hash).toBe("#hero");
+    unmount();
+
+    // Clicking either login button also clears the error pill and strips ?error= from URL
+    window.history.replaceState(null, "", "/?error=oauth_upstream_failed");
+    vi.spyOn(spotwayApi, "getMe").mockRejectedValueOnce(
+      new ApiError(API_ERROR_CODES.UNAUTHORIZED, "unauthorized", 401),
+    );
+    const onNavigate = vi.fn();
+    render(<WorkspaceShell onNavigate={onNavigate} />);
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("登录服务暂不可用");
+    fireEvent.click(screen.getByRole("button", { name: "使用 Gitee 登录" }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole("alert")).toBeNull();
+    });
+    expect(window.location.search).toBe("");
+    expect(onNavigate).toHaveBeenCalledWith(
+      expect.stringContaining("/api/v1/auth/gitee/login"),
+    );
+  });
+
+  it("resets submittingProvider when browser restores login page from BFCache via pageshow", async () => {
+    vi.spyOn(spotwayApi, "getMe").mockRejectedValueOnce(
+      new ApiError(API_ERROR_CODES.UNAUTHORIZED, "unauthorized", 401),
+    );
+    const onNavigate = vi.fn();
+
+    render(<WorkspaceShell onNavigate={onNavigate} />);
+
+    const giteeBtn = await screen.findByRole("button", { name: "使用 Gitee 登录" });
+    const githubBtn = screen.getByRole("button", { name: "使用 GitHub 登录" });
+    fireEvent.click(giteeBtn);
+
+    expect(
+      screen.getByRole("button", { name: "正在前往 Gitee 登录…" }),
+    ).toHaveAttribute("aria-busy", "true");
+    expect(githubBtn).toBeDisabled();
+
+    // Non-persisted pageshow must not clear an in-flight navigation click
+    const nonPersisted = new Event("pageshow");
+    Object.defineProperty(nonPersisted, "persisted", { value: false });
+    fireEvent(window, nonPersisted);
+    expect(
+      screen.getByRole("button", { name: "正在前往 Gitee 登录…" }),
+    ).toBeInTheDocument();
+    expect(githubBtn).toBeDisabled();
+
+    // BFCache restore (persisted === true) unlocks both login buttons so user can switch providers
+    const bfcacheRestore = new Event("pageshow");
+    Object.defineProperty(bfcacheRestore, "persisted", { value: true });
+    fireEvent(window, bfcacheRestore);
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: "使用 Gitee 登录" }),
+      ).not.toBeDisabled();
+      expect(
+        screen.getByRole("button", { name: "使用 GitHub 登录" }),
+      ).not.toBeDisabled();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "使用 GitHub 登录" }));
+    expect(onNavigate).toHaveBeenLastCalledWith(
+      expect.stringContaining("/api/v1/auth/github/login?redirect=%2F"),
+    );
   });
 });

@@ -10,9 +10,14 @@ import (
 const (
 	SessionTTL             = 30 * 24 * time.Hour
 	ProviderGitHub         = "github"
+	ProviderGitee          = "gitee"
 	AccessStatusWaitlisted = "waitlisted"
 	AccessStatusActive     = "active"
 )
+
+func IsSupportedOAuthProvider(provider string) bool {
+	return provider == ProviderGitHub || provider == ProviderGitee
+}
 
 // Email is a normalized, lowercase, non-empty verified email value object.
 type Email struct {
