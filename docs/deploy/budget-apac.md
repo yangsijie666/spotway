@@ -9,9 +9,10 @@
   │  HTTPS https://spotway.app
   ▼
 Cloudflare Workers（deploy/cloudflare-edge，免费层）
-  ├─ /*          ──► frontend/out/ 静态资源（不限流量，不消耗 Worker 调用次数）
-  ├─ /api/*      ──► 同源反代至 Fly.io 新加坡 (https://spotway-api.fly.dev)
-  └─ /media/*    ──► Worker 校验 AWS SigV4 签名 ──► 直读 R2 Binding（绕过 r2.cloudflarestorage.com 境内阻断）
+  ├─ /*              ──► frontend/out/ 静态资源（不限流量，不消耗 Worker 调用次数）
+  ├─ /api/*          ──► 同源反代至 Fly.io 新加坡 (https://spotway-api.fly.dev)
+  ├─ /_AMapService/* ──► 边缘层注入高德安全密钥 jscode 后转发至高德官方接口
+  └─ /media/*        ──► Worker 校验 AWS SigV4 签名 ──► 直读 R2 Binding（绕过 r2.cloudflarestorage.com 境内阻断）
                            │
                            ▼
         Fly.io Free 新加坡 sin（512MB RAM，auto_stop = suspend，0.2–0.4s 唤醒）
@@ -84,9 +85,14 @@ psql -v ON_ERROR_STOP=1 "$DATABASE_DIRECT_URL" -f backend/migrations/000004_add_
    openssl rand -hex 32   # 用于 OAUTH_STATE_SECRET
    openssl rand -hex 32   # 用于 EDGE_SHARED_SECRET（Fly 与 CF Worker 共用）
    ```
-3. 准备地图搜索 Key（建议两个都配）：
-   - `AMAP_API_KEY`：高德开放平台 Web 服务 Key（中国大陆搜点）
-   - `GOOGLE_PLACES_API_KEY`：Google Cloud 启用 Places API (New) + Geocoding API 的 Key（台湾 / 新加坡 / 海外搜点）
+3. 准备地图 Key（服务端搜索 + 浏览器端底图分离）：
+   - 服务端（Go 后端）：
+     - `AMAP_API_KEY`：高德开放平台 Web 服务 Key（中国大陆搜点）
+     - `GOOGLE_PLACES_API_KEY`：Google Cloud 启用 Places API (New) + Geocoding API 的 Key（台湾 / 新加坡 / 海外搜点）
+   - 浏览器端（前端静态构建 + CF Worker 代理）：
+     - `NEXT_PUBLIC_GOOGLE_MAPS_API_KEY`：建议单独新建一把**仅限 `Maps JavaScript API` + 限制 HTTP Referrer 为 `https://spotway.app/*`** 的浏览器专用 Key（与后端 Places Key 隔离）
+     - `NEXT_PUBLIC_AMAP_WEB_JS_KEY`：高德开放平台 Web 端（JS API）Key（配置域名白名单 `spotway.app`）
+     - `AMAP_WEB_JS_SECURITY_CODE`：配套安全密钥 `jscode`，仅写入 Cloudflare Worker Secret，通过 `/_AMapService/*` 边缘注入，不打包进前端静态文件
 
 ---
 
@@ -131,20 +137,25 @@ psql -v ON_ERROR_STOP=1 "$DATABASE_DIRECT_URL" -f backend/migrations/000004_add_
 1. 构建指向同源域名 `https://spotway.app` 的静态前端产物（`frontend/out/`）：
    ```bash
    cd frontend
-   NEXT_PUBLIC_API_BASE_URL="https://spotway.app" npm run build
+   NEXT_PUBLIC_API_BASE_URL="https://spotway.app" \
+   NEXT_PUBLIC_GOOGLE_MAPS_API_KEY="你的Google前端MapsJS专用Key" \
+   NEXT_PUBLIC_AMAP_WEB_JS_KEY="你的高德Web端JSKey" \
+   npm run build
    ```
-2. 首次部署 Cloudflare Edge Worker（上传 `frontend/out/` + `/api/*` 反代 + `/media/*` R2 验签直出）：
+   > 注意：生产构建**不要**设置 `NEXT_PUBLIC_AMAP_SECURITY_JS_CODE`，前端会自动走同源 `https://spotway.app/_AMapService` 代理，由 Cloudflare Worker 在边缘层安全注入 `jscode`。
+2. 首次部署 Cloudflare Edge Worker（上传 `frontend/out/` + `/api/*` 反代 + `/_AMapService/*` 安全密钥代理 + `/media/*` R2 验签直出）：
    ```bash
    cd ../deploy/cloudflare-edge
    npm install
    npx wrangler login
-   npx wrangler secret put API_ORIGIN            # 填 https://spotway-api-x8k2.fly.dev
-   npx wrangler secret put EDGE_SHARED_SECRET    # 填与第五步完全一致的 EDGE_SHARED_SECRET
-   npx wrangler secret put S3_ACCESS_KEY_ID      # 填与第五步完全一致的 R2 S3_ACCESS_KEY_ID
-   npx wrangler secret put S3_SECRET_ACCESS_KEY  # 填与第五步完全一致的 R2 S3_SECRET_ACCESS_KEY
+   npx wrangler secret put API_ORIGIN                # 填 https://spotway-api-x8k2.fly.dev
+   npx wrangler secret put EDGE_SHARED_SECRET        # 填与第五步完全一致的 EDGE_SHARED_SECRET
+   npx wrangler secret put S3_ACCESS_KEY_ID          # 填与第五步完全一致的 R2 S3_ACCESS_KEY_ID
+   npx wrangler secret put S3_SECRET_ACCESS_KEY      # 填与第五步完全一致的 R2 S3_SECRET_ACCESS_KEY
+   npx wrangler secret put AMAP_WEB_JS_SECURITY_CODE # 填高德 Web 端 JS API 配套安全密钥 jscode
    npm run deploy
    ```
-   > 四个 secret 全部通过 Wrangler 加密存储在 Cloudflare，不会出现在公开仓库；若有人绕过 Cloudflare 直接请求 `https://spotway-api-x8k2.fly.dev`，后端会在进入路由与数据库之前直接返回 `403`。
+   > 五个 secret 全部通过 Wrangler 加密存储在 Cloudflare，不会出现在公开仓库；若有人绕过 Cloudflare 直接请求 `https://spotway-api-x8k2.fly.dev`，后端会在进入路由与数据库之前直接返回 `403`。
 3. 验证上线：
    - 打开 `https://spotway.app/api/v1/health` → 应返回 `{"code":0,"msg":"","data":{"database":"ok","service":"spotway-backend","status":"ok"}}`
    - 打开 `https://spotway.app` → 点击 GitHub 登录 → 登录后上传一张图片，确认图片 URL 为 `https://spotway.app/media/spotway-media/...` 且能正常加载。

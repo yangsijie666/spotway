@@ -1,7 +1,6 @@
 "use client";
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import L from 'leaflet';
 import {
   AlertCircle,
   Check,
@@ -20,20 +19,24 @@ import { BeModal } from '@/components/ui/BeModal';
 import { BeAlert } from '@/components/ui/BeAlert';
 import { MapSourceSwitcher } from '@/components/MapSourceSwitcher';
 import {
-  attachManagedTileLayer,
+  createSpotwayMap,
+  type LatLng,
+  type MapEngineStatus,
+  type MapMarkerHandle,
+  type MapPolylineHandle,
+  type MapViewportHandle,
+  type MarkerIconSpec,
+} from '@/lib/mapEngine';
+import {
   getAlternateProviderSource,
   getMapProvider,
   getMapStyle,
   getMapTileSource,
-  getNextFallbackSource,
-  hasUserSavedMapTileSource,
   loadSavedMapTileSource,
   saveMapTileSource,
   subscribeMapTileSource,
-  type AttachedTileLayerHandle,
   type MapProviderId,
   type MapTileSourceId,
-  type TileHealth,
 } from '@/lib/mapTiles';
 import {
   reverseGeocodePlace,
@@ -99,30 +102,30 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | null> {
   });
 }
 
-function makeOriginDotIcon() {
-  return L.divIcon({
+function makeOriginDotIcon(): MarkerIconSpec {
+  return {
     className: '',
     html:
       '<div class="sw-lp-origin-marker" aria-hidden="true">' +
       '<span class="sw-lp-origin-halo"></span>' +
       '<span class="sw-lp-origin-core"></span>' +
       '</div>',
-    iconSize: [36, 36],
-    iconAnchor: [18, 18],
-  });
+    size: [36, 36],
+    anchor: [18, 18],
+  };
 }
 
-function makeCandidatePinIcon(num: number, isActive: boolean) {
-  return L.divIcon({
+function makeCandidatePinIcon(num: number, isActive: boolean): MarkerIconSpec {
+  return {
     className: '',
     html: `<div class="sw-lp-candidate-pin" data-active="${isActive ? 'true' : 'false'}">${num}</div>`,
-    iconSize: [28, 28],
-    iconAnchor: [14, 14],
-  });
+    size: [28, 28],
+    anchor: [14, 14],
+  };
 }
 
-function makeSelectedPinIcon() {
-  return L.divIcon({
+function makeSelectedPinIcon(): MarkerIconSpec {
+  return {
     className: 'sw-lp-pin-marker-host',
     html:
       '<div class="sw-lp-marker-pin" data-lifted="false" data-dropping="true">' +
@@ -134,9 +137,9 @@ function makeSelectedPinIcon() {
       '<circle cx="14" cy="14" r="4.8" fill="#E85D3F" />' +
       '</svg>' +
       '</div>',
-    iconSize: [36, 46],
-    iconAnchor: [18, 44],
-  });
+    size: [36, 46],
+    anchor: [18, 44],
+  };
 }
 
 function formatCompactDistance(meters?: number): string {
@@ -149,13 +152,11 @@ function formatCompactDistance(meters?: number): string {
 
 export const MapPickerModalInner: React.FC<Props> = ({ request, onClose }) => {
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
-  const mapRef = useRef<L.Map | null>(null);
-  const tileHandleRef = useRef<AttachedTileLayerHandle | null>(null);
-  const attributionRef = useRef<L.Control.Attribution | null>(null);
-  const anchorMarkerRef = useRef<L.Marker | null>(null);
-  const selectedMarkerRef = useRef<L.Marker | null>(null);
-  const tetherLineRef = useRef<L.Polyline | null>(null);
-  const candidateMarkersRef = useRef<Map<number, L.Marker>>(new Map());
+  const mapRef = useRef<MapViewportHandle | null>(null);
+  const anchorMarkerRef = useRef<MapMarkerHandle | null>(null);
+  const selectedMarkerRef = useRef<MapMarkerHandle | null>(null);
+  const tetherLineRef = useRef<MapPolylineHandle | null>(null);
+  const candidateMarkersRef = useRef<Map<number, MapMarkerHandle>>(new Map());
   const searchWrapRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const nameInputRef = useRef<HTMLInputElement | null>(null);
@@ -164,11 +165,15 @@ export const MapPickerModalInner: React.FC<Props> = ({ request, onClose }) => {
   const [tileSource, setTileSource] = useState<MapTileSourceId>(() =>
     loadSavedMapTileSource(),
   );
-  const [tileHealth, setTileHealth] = useState<TileHealth>('loading');
+  const [engineStatus, setEngineStatus] = useState<MapEngineStatus>({
+    health: 'loading',
+    activeEngine: getMapProvider(tileSource),
+    requestedSource: tileSource,
+    fallbackActive: false,
+  });
   const [mapReadySeq, setMapReadySeq] = useState(0);
   const [retryTileSeq, setRetryTileSeq] = useState(0);
-  const triedSourcesRef = useRef<Set<MapTileSourceId>>(new Set());
-  const allowAutoFallbackRef = useRef<boolean>(!hasUserSavedMapTileSource());
+  const prevRetrySeqRef = useRef(0);
   const tileSourceRef = useRef<MapTileSourceId>(tileSource);
   tileSourceRef.current = tileSource;
 
@@ -216,7 +221,6 @@ export const MapPickerModalInner: React.FC<Props> = ({ request, onClose }) => {
   useEffect(
     () =>
       subscribeMapTileSource((nextId) => {
-        allowAutoFallbackRef.current = false;
         setTileSource(nextId);
       }),
     [],
@@ -257,9 +261,8 @@ export const MapPickerModalInner: React.FC<Props> = ({ request, onClose }) => {
   };
 
   const clearCandidateMarkers = () => {
-    const map = mapRef.current;
     candidateMarkersRef.current.forEach((m) => {
-      if (map && map.hasLayer(m)) map.removeLayer(m);
+      m.remove();
     });
     candidateMarkersRef.current.clear();
   };
@@ -267,8 +270,6 @@ export const MapPickerModalInner: React.FC<Props> = ({ request, onClose }) => {
   const handleManualTileSourceChange = (nextId: MapTileSourceId) => {
     const prevProvider = getMapProvider(tileSourceRef.current);
     const nextProvider = getMapProvider(nextId);
-    allowAutoFallbackRef.current = false;
-    triedSourcesRef.current = new Set([nextId]);
     setTileSource(nextId);
     tileSourceRef.current = nextId;
     saveMapTileSource(nextId);
@@ -282,8 +283,6 @@ export const MapPickerModalInner: React.FC<Props> = ({ request, onClose }) => {
   const handleSwitchAlternateProviderAndSearch = () => {
     const altSource = getAlternateProviderSource(tileSourceRef.current);
     const altProvider = getMapProvider(altSource);
-    allowAutoFallbackRef.current = false;
-    triedSourcesRef.current = new Set([altSource]);
     setTileSource(altSource);
     tileSourceRef.current = altSource;
     saveMapTileSource(altSource);
@@ -293,31 +292,21 @@ export const MapPickerModalInner: React.FC<Props> = ({ request, onClose }) => {
   };
 
   const handleCycleFallbackSource = () => {
-    allowAutoFallbackRef.current = false;
-    const next =
-      getNextFallbackSource(tileSourceRef.current, triedSourcesRef.current) ||
-      getAlternateProviderSource(tileSourceRef.current);
-    triedSourcesRef.current.add(next);
+    const next = getAlternateProviderSource(tileSourceRef.current);
     setTileSource(next);
     tileSourceRef.current = next;
     saveMapTileSource(next);
   };
 
   const syncPinOffScreen = (
-    map: L.Map | null = mapRef.current,
+    map: MapViewportHandle | null = mapRef.current,
     target: { lat: number; lng: number } | null = pickedRef.current,
   ) => {
-    if (!map || !target || typeof map.getBounds !== 'function') {
+    if (!map || !target) {
       setPinOffScreen(false);
       return;
     }
-    const bounds = map.getBounds();
-    if (!bounds || typeof bounds.contains !== 'function') {
-      setPinOffScreen(false);
-      return;
-    }
-    const padded = typeof bounds.pad === 'function' ? bounds.pad(-0.04) : bounds;
-    setPinOffScreen(!padded.contains([target.lat, target.lng]));
+    setPinOffScreen(!map.isLatLngInBounds(target, -0.04));
   };
 
   const syncSelectedPinDom = (opts: {
@@ -345,7 +334,7 @@ export const MapPickerModalInner: React.FC<Props> = ({ request, onClose }) => {
   };
 
   const updateTetherLine = (
-    map: L.Map | null,
+    map: MapViewportHandle | null,
     target: { lat: number; lng: number } | null,
     visible: boolean,
   ) => {
@@ -353,7 +342,7 @@ export const MapPickerModalInner: React.FC<Props> = ({ request, onClose }) => {
     const anchor = requestRef.current?.initialLoc;
     if (!anchor || !target || !visible) {
       if (tetherLineRef.current) {
-        map.removeLayer(tetherLineRef.current);
+        tetherLineRef.current.remove();
         tetherLineRef.current = null;
       }
       return;
@@ -362,27 +351,27 @@ export const MapPickerModalInner: React.FC<Props> = ({ request, onClose }) => {
     const dist = haversineMeters(anchor.lat, anchor.lng, target.lat, target.lng);
     if (dist < 8) {
       if (tetherLineRef.current) {
-        map.removeLayer(tetherLineRef.current);
+        tetherLineRef.current.remove();
         tetherLineRef.current = null;
       }
       return;
     }
 
-    const pts: L.LatLngExpression[] = [
-      [anchor.lat, anchor.lng],
-      [target.lat, target.lng],
+    const pts: LatLng[] = [
+      { lat: anchor.lat, lng: anchor.lng },
+      { lat: target.lat, lng: target.lng },
     ];
-    if (tetherLineRef.current && typeof tetherLineRef.current.setLatLngs === 'function') {
-      tetherLineRef.current.setLatLngs(pts);
+    if (tetherLineRef.current) {
+      tetherLineRef.current.setPath(pts);
     } else {
-      tetherLineRef.current = L.polyline(pts, {
+      tetherLineRef.current = map.addPolyline({
+        path: pts,
         color: '#171717',
         weight: 3,
         dashArray: '1 8',
         lineCap: 'round',
         opacity: 0.72,
-        interactive: false,
-      }).addTo(map);
+      });
     }
   };
 
@@ -430,63 +419,52 @@ export const MapPickerModalInner: React.FC<Props> = ({ request, onClose }) => {
   };
 
   const ensureSelectedMarker = (
-    map: L.Map,
+    map: MapViewportHandle,
     lat: number,
     lng: number,
     opts?: { pulseDrop?: boolean },
   ) => {
     if (selectedMarkerRef.current) {
-      selectedMarkerRef.current.setLatLng([lat, lng]);
+      selectedMarkerRef.current.setPosition({ lat, lng });
       syncSelectedPinDom({ lifted: false, pulseDrop: opts?.pulseDrop });
       return selectedMarkerRef.current;
     }
 
-    const marker = L.marker([lat, lng], {
+    const marker = map.addMarker({
+      position: { lat, lng },
       icon: makeSelectedPinIcon(),
       draggable: true,
-      autoPan: true,
-      autoPanPadding: [48, 48],
-      zIndexOffset: 360,
-    }).addTo(map);
-
-    marker.on('click', (ev) => {
-      L.DomEvent.stopPropagation(ev);
-    });
-
-    marker.on('dragstart', () => {
-      if (settleTimerRef.current !== null) {
-        window.clearTimeout(settleTimerRef.current);
-        settleTimerRef.current = null;
-      }
-      resolveSeqRef.current += 1;
-      draggingPinRef.current = true;
-      setResultsOpen(false);
-      setHoveredIdx(null);
-      setActiveKeyIdx(-1);
-      setConfirmed(false);
-      setEditingName(false);
-      setStatus('moving');
-      syncSelectedPinDom({ lifted: true, muted: false });
-      const ll =
-        typeof marker.getLatLng === 'function' ? marker.getLatLng() : { lat, lng };
-      setDragLiveCoord({ lat: ll.lat, lng: ll.lng });
-    });
-
-    marker.on('drag', () => {
-      if (typeof marker.getLatLng !== 'function') return;
-      const ll = marker.getLatLng();
-      setDragLiveCoord({ lat: ll.lat, lng: ll.lng });
-      updateTetherLine(map, ll, true);
-    });
-
-    marker.on('dragend', () => {
-      draggingPinRef.current = false;
-      setDragLiveCoord(null);
-      syncSelectedPinDom({ lifted: false, pulseDrop: true });
-      const ll =
-        typeof marker.getLatLng === 'function' ? marker.getLatLng() : { lat, lng };
-      updateTetherLine(map, ll, true);
-      resolvePointAt(ll.lat, ll.lng);
+      zIndex: 360,
+      onClick: () => {
+        // Click stops propagation inside adapter; keep pin selected without dropping a duplicate
+      },
+      onDragStart: (ll) => {
+        if (settleTimerRef.current !== null) {
+          window.clearTimeout(settleTimerRef.current);
+          settleTimerRef.current = null;
+        }
+        resolveSeqRef.current += 1;
+        draggingPinRef.current = true;
+        setResultsOpen(false);
+        setHoveredIdx(null);
+        setActiveKeyIdx(-1);
+        setConfirmed(false);
+        setEditingName(false);
+        setStatus('moving');
+        syncSelectedPinDom({ lifted: true, muted: false });
+        setDragLiveCoord({ lat: ll.lat, lng: ll.lng });
+      },
+      onDrag: (ll) => {
+        setDragLiveCoord({ lat: ll.lat, lng: ll.lng });
+        updateTetherLine(map, ll, true);
+      },
+      onDragEnd: (ll) => {
+        draggingPinRef.current = false;
+        setDragLiveCoord(null);
+        syncSelectedPinDom({ lifted: false, pulseDrop: true });
+        updateTetherLine(map, ll, true);
+        resolvePointAt(ll.lat, ll.lng);
+      },
     });
 
     selectedMarkerRef.current = marker;
@@ -531,15 +509,14 @@ export const MapPickerModalInner: React.FC<Props> = ({ request, onClose }) => {
 
     map.stop();
     if (prefersReducedMotion()) {
-      map.setView([loc.lat, loc.lng], targetZoom, { animate: false });
+      map.setView({ lat: loc.lat, lng: loc.lng }, targetZoom, { animate: false });
     } else if (targetZoom === map.getZoom()) {
-      map.panTo([loc.lat, loc.lng], {
+      map.panTo({ lat: loc.lat, lng: loc.lng }, {
         animate: true,
         duration: 0.42,
-        easeLinearity: 0.25,
       });
     } else {
-      map.setView([loc.lat, loc.lng], targetZoom, {
+      map.setView({ lat: loc.lat, lng: loc.lng }, targetZoom, {
         animate: true,
         duration: 0.42,
       });
@@ -557,11 +534,11 @@ export const MapPickerModalInner: React.FC<Props> = ({ request, onClose }) => {
     const targetZoom = currentZoom < 12 ? 15 : currentZoom;
     map.stop();
     if (prefersReducedMotion()) {
-      map.setView([cur.lat, cur.lng], targetZoom, { animate: false });
+      map.setView({ lat: cur.lat, lng: cur.lng }, targetZoom, { animate: false });
     } else if (targetZoom === currentZoom) {
-      map.panTo([cur.lat, cur.lng], { animate: true, duration: 0.38 });
+      map.panTo({ lat: cur.lat, lng: cur.lng }, { animate: true, duration: 0.38 });
     } else {
-      map.setView([cur.lat, cur.lng], targetZoom, { animate: true, duration: 0.4 });
+      map.setView({ lat: cur.lat, lng: cur.lng }, targetZoom, { animate: true, duration: 0.4 });
     }
     syncSelectedPinDom({ pulseDrop: true });
     setPinOffScreen(false);
@@ -748,23 +725,21 @@ export const MapPickerModalInner: React.FC<Props> = ({ request, onClose }) => {
     clearCandidateMarkers();
     if (!resultsOpen || results.length === 0) return;
 
-    const latLngs: L.LatLngExpression[] = [];
+    const latLngs: LatLng[] = [];
     results.forEach((cand, idx) => {
-      const marker = L.marker([cand.lat, cand.lng], {
+      const marker = map.addMarker({
+        position: { lat: cand.lat, lng: cand.lng },
         icon: makeCandidatePinIcon(idx + 1, false),
-        zIndexOffset: 240 - idx,
+        zIndex: 240 - idx,
+        onMouseEnter: () => setHoveredIdx(idx),
+        onMouseLeave: () =>
+          setHoveredIdx((prev) => (prev === idx ? null : prev)),
+        onClick: () => {
+          selectPresetLocation(cand, 16);
+        },
       });
-      marker.on('mouseover', () => setHoveredIdx(idx));
-      marker.on('mouseout', () =>
-        setHoveredIdx((prev) => (prev === idx ? null : prev)),
-      );
-      marker.on('click', (ev) => {
-        L.DomEvent.stopPropagation(ev);
-        selectPresetLocation(cand, 16);
-      });
-      marker.addTo(map);
       candidateMarkersRef.current.set(idx, marker);
-      latLngs.push([cand.lat, cand.lng]);
+      latLngs.push({ lat: cand.lat, lng: cand.lng });
     });
 
     // Pad left side by floating search panel width so ALL numbered pins land in the open right map area
@@ -774,12 +749,12 @@ export const MapPickerModalInner: React.FC<Props> = ({ request, onClose }) => {
 
     // Filter fitBounds targets to avoid zooming out to mid-ocean when global outliers exist (>150km from top match)
     const anchor = results[0];
-    const localLatLngs: L.LatLngExpression[] = results
+    const localLatLngs: LatLng[] = results
       .filter(
         (cand) =>
           haversineMeters(anchor.lat, anchor.lng, cand.lat, cand.lng) <= 150_000,
       )
-      .map((cand) => [cand.lat, cand.lng]);
+      .map((cand) => ({ lat: cand.lat, lng: cand.lng }));
     const fitTargets = localLatLngs.length > 0 ? localLatLngs : [latLngs[0]];
 
     if (fitTargets.length === 1) {
@@ -787,14 +762,13 @@ export const MapPickerModalInner: React.FC<Props> = ({ request, onClose }) => {
       // Offset center slightly right when panel is open on desktop
       if (!isNarrow) {
         const pt = map.project(fitTargets[0], targetZoom);
-        const shifted = map.unproject(L.point(pt.x - 160, pt.y), targetZoom);
+        const shifted = map.unproject({ x: pt.x - 160, y: pt.y }, targetZoom);
         map.setView(shifted, targetZoom, { animate: !prefersReducedMotion(), duration: 0.35 });
       } else {
         map.setView(fitTargets[0], targetZoom, { animate: !prefersReducedMotion(), duration: 0.35 });
       }
     } else {
-      const bounds = L.latLngBounds(fitTargets);
-      map.fitBounds(bounds, {
+      map.fitBounds(fitTargets, {
         paddingTopLeft: [padLeft, padTop],
         paddingBottomRight: [56, 56],
         maxZoom: 16,
@@ -814,7 +788,7 @@ export const MapPickerModalInner: React.FC<Props> = ({ request, onClose }) => {
     candidateMarkersRef.current.forEach((marker, idx) => {
       const isActive = activeIdx === idx;
       marker.setIcon(makeCandidatePinIcon(idx + 1, isActive));
-      marker.setZIndexOffset(isActive ? 500 : 240 - idx);
+      marker.setZIndex(isActive ? 500 : 240 - idx);
     });
   }, [hoveredIdx, activeKeyIdx]);
 
@@ -856,7 +830,7 @@ export const MapPickerModalInner: React.FC<Props> = ({ request, onClose }) => {
     return () => document.removeEventListener('mousedown', onDown);
   }, [resultsOpen]);
 
-  // Initialize Leaflet map when modal opens
+  // Initialize unified map engine when modal opens
   useEffect(() => {
     if (!request) return undefined;
 
@@ -874,8 +848,6 @@ export const MapPickerModalInner: React.FC<Props> = ({ request, onClose }) => {
     resolveSeqRef.current += 1;
     draggingPinRef.current = false;
     dismissedResultsOnDownRef.current = false;
-    triedSourcesRef.current = new Set([initialSource]);
-    allowAutoFallbackRef.current = !hasUserSavedMapTileSource();
 
     setSearching(false);
     setSearchHint('');
@@ -905,32 +877,24 @@ export const MapPickerModalInner: React.FC<Props> = ({ request, onClose }) => {
 
     const initTimer = window.setTimeout(() => {
       if (!mapContainerRef.current) return;
-      if (tileHandleRef.current) {
-        tileHandleRef.current.cleanup();
-        tileHandleRef.current = null;
-      }
       if (mapRef.current) {
-        mapRef.current.stop();
-        mapRef.current.off();
-        mapRef.current.remove();
+        mapRef.current.destroy();
         mapRef.current = null;
         anchorMarkerRef.current = null;
         selectedMarkerRef.current = null;
         tetherLineRef.current = null;
-        attributionRef.current = null;
         candidateMarkersRef.current.clear();
       }
 
-      const map = L.map(mapContainerRef.current, {
-        zoomControl: false,
-        attributionControl: false,
+      const map = createSpotwayMap({
+        container: mapContainerRef.current,
+        center: { lat: startLat, lng: startLng },
+        zoom: request.initialLoc ? 16 : 14,
         minZoom: 3,
         maxZoom: 19,
-      }).setView([startLat, startLng], request.initialLoc ? 16 : 14);
-
-      const attr = L.control.attribution({ position: 'bottomleft', prefix: false });
-      attr.addTo(map);
-      attributionRef.current = attr;
+        sourceId: initialSource,
+        onStatusChange: setEngineStatus,
+      });
 
       const syncViewportMeta = () => {
         setCanZoomIn(map.getZoom() < map.getMaxZoom());
@@ -942,14 +906,12 @@ export const MapPickerModalInner: React.FC<Props> = ({ request, onClose }) => {
       map.on('moveend', syncViewportMeta);
 
       if (request.initialLoc) {
-        anchorMarkerRef.current = L.marker(
-          [request.initialLoc.lat, request.initialLoc.lng],
-          {
-            icon: makeOriginDotIcon(),
-            interactive: false,
-            zIndexOffset: -50,
-          },
-        ).addTo(map);
+        anchorMarkerRef.current = map.addMarker({
+          position: { lat: request.initialLoc.lat, lng: request.initialLoc.lng },
+          icon: makeOriginDotIcon(),
+          interactive: false,
+          zIndex: -50,
+        });
 
         ensureSelectedMarker(map, request.initialLoc.lat, request.initialLoc.lng);
       }
@@ -964,7 +926,7 @@ export const MapPickerModalInner: React.FC<Props> = ({ request, onClose }) => {
       });
 
       // Explicit click on the map drops or repositions the draggable geographic pin directly there.
-      map.on('click', (ev: L.LeafletMouseEvent) => {
+      map.on('click', (ll: LatLng) => {
         if (dismissedResultsOnDownRef.current) {
           dismissedResultsOnDownRef.current = false;
           return;
@@ -978,7 +940,7 @@ export const MapPickerModalInner: React.FC<Props> = ({ request, onClose }) => {
         setConfirmed(false);
         setEditingName(false);
 
-        const { lat, lng } = ev.latlng;
+        const { lat, lng } = ll;
         ensureSelectedMarker(map, lat, lng, { pulseDrop: true });
         syncSelectedPinDom({ muted: false });
         updateTetherLine(map, { lat, lng }, true);
@@ -1002,66 +964,26 @@ export const MapPickerModalInner: React.FC<Props> = ({ request, onClose }) => {
       resolveSeqRef.current += 1;
       draggingPinRef.current = false;
       clearCandidateMarkers();
-      if (tileHandleRef.current) {
-        tileHandleRef.current.cleanup();
-        tileHandleRef.current = null;
-      }
       if (mapRef.current) {
-        mapRef.current.stop();
-        mapRef.current.off();
-        mapRef.current.remove();
+        mapRef.current.destroy();
         mapRef.current = null;
         anchorMarkerRef.current = null;
         selectedMarkerRef.current = null;
         tetherLineRef.current = null;
-        attributionRef.current = null;
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [request]);
 
-  // Swap tile layer seamlessly whenever `tileSource` changes (or map mounts)
+  // Swap engine / style seamlessly whenever `tileSource` or retry changes
   useEffect(() => {
     const map = mapRef.current;
-    if (!request || !map) return undefined;
-
-    if (tileHandleRef.current) {
-      tileHandleRef.current.cleanup();
-      tileHandleRef.current = null;
-    }
-
-    const spec = getMapTileSource(tileSource);
-    const attr = attributionRef.current;
-    if (attr) {
-      (attr as unknown as { _attributions: Record<string, number> })._attributions = {};
-      attr.addAttribution(spec.attribution);
-    }
-
-    const handle = attachManagedTileLayer(map, tileSource, (health) => {
-      setTileHealth(health);
-      if (health === 'error') {
-        triedSourcesRef.current.add(tileSource);
-        if (allowAutoFallbackRef.current) {
-          allowAutoFallbackRef.current = false;
-          const fallback = getNextFallbackSource(tileSource, triedSourcesRef.current);
-          if (fallback) {
-            triedSourcesRef.current.add(fallback);
-            setTileSource(fallback);
-            tileSourceRef.current = fallback;
-          }
-        }
-      }
-    });
-    tileHandleRef.current = handle;
+    if (!request || !map) return;
+    const isRetry = retryTileSeq !== prevRetrySeqRef.current;
+    prevRetrySeqRef.current = retryTileSeq;
+    map.setSource(tileSource, { retry: isRetry });
     setCanZoomIn(map.getZoom() < map.getMaxZoom());
     setCanZoomOut(map.getZoom() > map.getMinZoom());
-
-    return () => {
-      handle.cleanup();
-      if (tileHandleRef.current === handle) {
-        tileHandleRef.current = null;
-      }
-    };
   }, [request, tileSource, mapReadySeq, retryTileSeq]);
 
   const handleGpsLocate = () => {
@@ -1129,11 +1051,11 @@ export const MapPickerModalInner: React.FC<Props> = ({ request, onClose }) => {
     if (!map) return;
     map.stop();
     if (prefersReducedMotion()) {
-      map.setView([lat, lng], 14, { animate: false });
+      map.setView({ lat, lng }, 14, { animate: false });
     } else if (map.getZoom() === 14) {
-      map.panTo([lat, lng], { animate: true, duration: 0.42 });
+      map.panTo({ lat, lng }, { animate: true, duration: 0.42 });
     } else {
-      map.setView([lat, lng], 14, { animate: true, duration: 0.42 });
+      map.setView({ lat, lng }, 14, { animate: true, duration: 0.42 });
     }
   };
 
@@ -1153,9 +1075,9 @@ export const MapPickerModalInner: React.FC<Props> = ({ request, onClose }) => {
     setResultsOpen(false);
 
     // Shift + Arrow fine-tunes the selected pin; plain Arrow keys freely pan the viewport
-    if (e.shiftKey && pickedRef.current && typeof map.latLngToContainerPoint === 'function') {
-      const pt = map.latLngToContainerPoint([pickedRef.current.lat, pickedRef.current.lng]);
-      const nextLatLng = map.containerPointToLatLng(L.point(pt.x + dx, pt.y + dy));
+    if (e.shiftKey && pickedRef.current) {
+      const pt = map.project({ lat: pickedRef.current.lat, lng: pickedRef.current.lng });
+      const nextLatLng = map.unproject({ x: pt.x + dx, y: pt.y + dy });
       setConfirmed(false);
       ensureSelectedMarker(map, nextLatLng.lat, nextLatLng.lng, { pulseDrop: true });
       updateTetherLine(map, nextLatLng, true);
@@ -1163,7 +1085,7 @@ export const MapPickerModalInner: React.FC<Props> = ({ request, onClose }) => {
       return;
     }
 
-    map.panBy([dx, dy], { animate: !prefersReducedMotion(), duration: 0.25 });
+    map.panBy(dx, dy, { animate: !prefersReducedMotion(), duration: 0.25 });
   };
 
   const commitNameEdit = () => {
@@ -1471,10 +1393,10 @@ export const MapPickerModalInner: React.FC<Props> = ({ request, onClose }) => {
                 <span>{geoHint}</span>
               </div>
             )}
-            {!geoHint && tileHealth === 'error' && (
+            {!geoHint && engineStatus.health === 'error' ? (
               <div className="sw-lp-tile-pill sw-lp-tile-pill--warn" role="alert">
                 <AlertCircle className="size-3.5 shrink-0" aria-hidden="true" />
-                <span>{getMapTileSource(tileSource).shortLabel} 地图暂不可用</span>
+                <span>底图加载受限</span>
                 <button
                   type="button"
                   className="sw-lp-tile-switch-btn"
@@ -1491,7 +1413,32 @@ export const MapPickerModalInner: React.FC<Props> = ({ request, onClose }) => {
                   <span>换用 {altProviderLabel}</span>
                 </button>
               </div>
-            )}
+            ) : !geoHint && engineStatus.fallbackActive && engineStatus.health === 'ready' ? (
+              <div className="sw-lp-tile-pill sw-lp-tile-pill--info" role="status">
+                <span>
+                  {engineStatus.fallbackReason === 'missing_key'
+                    ? '当前使用备用底图'
+                    : `${getMapTileSource(tileSource).shortLabel} 暂不可用 · 已切至备用底图`}
+                </span>
+                {engineStatus.fallbackReason !== 'missing_key' && (
+                  <button
+                    type="button"
+                    className="sw-lp-tile-switch-btn"
+                    onClick={() => setRetryTileSeq((n) => n + 1)}
+                  >
+                    <RefreshCw className="size-3" aria-hidden="true" />
+                    <span>重试</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="sw-lp-tile-switch-btn"
+                  onClick={handleCycleFallbackSource}
+                >
+                  <span>换用 {altProviderLabel}</span>
+                </button>
+              </div>
+            ) : null}
 
             {/* Top-Right Single Icon-Only Layer & Provider Switcher */}
             <div className="sw-lp-layer-ctrl">

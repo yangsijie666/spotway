@@ -15597,12 +15597,13 @@ textarea::placeholder {
 }
 
 .sw-map-tile-status {
-  top: 12px !important;
+  top: 50px !important;
   bottom: auto !important;
-  left: 50% !important;
-  transform: translateX(-50%);
-  max-width: calc(100% - 108px) !important;
+  left: 10px !important;
+  transform: none !important;
+  max-width: calc(100% - 20px) !important;
   z-index: 452 !important;
+  white-space: nowrap;
 }
 
 .sw-map-tile-spinner {
@@ -16751,6 +16752,69 @@ textarea::placeholder {
   border-top-color: rgba(24, 24, 27, 0.92);
 }
 
+/* Unified Multi-Engine Map Host & Engine-Agnostic Custom Markers / Tooltips */
+.sw-map-native-host {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  background: #ECECF0;
+  font-family: var(--font-sans);
+}
+
+.sw-map-leaflet-marker-shell {
+  background: transparent;
+  border: none;
+  overflow: visible;
+}
+
+.sw-map-marker-root {
+  position: relative;
+  overflow: visible;
+}
+
+.sw-map-marker-body {
+  position: relative;
+  overflow: visible;
+}
+
+.sw-map-custom-tooltip {
+  position: absolute;
+  left: 50%;
+  bottom: calc(100% + 8px);
+  transform: translateX(-50%) translateY(2px);
+  padding: 4px 8px;
+  border-radius: 7px;
+  background: rgba(24, 24, 27, 0.92);
+  color: #FFFFFF;
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  font-weight: var(--weight-medium);
+  line-height: 1.35;
+  white-space: nowrap;
+  pointer-events: none;
+  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.22);
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 130ms ease, transform 130ms ease;
+  z-index: 2000;
+}
+
+.sw-map-custom-tooltip::after {
+  content: "";
+  position: absolute;
+  top: 100%;
+  left: 50%;
+  transform: translateX(-50%);
+  border: 5px solid transparent;
+  border-top-color: rgba(24, 24, 27, 0.92);
+}
+
+.sw-map-marker-root[data-has-tooltip="true"]:hover .sw-map-custom-tooltip {
+  opacity: 1;
+  visibility: visible;
+  transform: translateX(-50%) translateY(0);
+}
+
 /* Primary Action Navigation Pill on Left Timeline Cards & Map Peek Card */
 .sw-nav-action-pill {
   appearance: none;
@@ -17750,6 +17814,23 @@ textarea::placeholder {
   background: rgb(255 251 235 / 0.96);
   border-color: rgb(217 119 6 / 0.3);
   color: #92400e;
+}
+
+.sw-lp-tile-pill--info {
+  background: rgb(255 255 255 / 0.94);
+  border-color: oklch(15% 0 0 / 0.12);
+  color: var(--app-ink-subtle, #3F3F46);
+}
+
+.sw-lp-tile-pill--info .sw-lp-tile-switch-btn {
+  border-color: oklch(15% 0 0 / 0.16);
+  background: #ffffff;
+  color: var(--app-ink, #1A1B1E);
+}
+
+.sw-lp-tile-pill--info .sw-lp-tile-switch-btn:hover {
+  background: #f4f4f5;
+  border-color: oklch(15% 0 0 / 0.28);
 }
 
 .sw-lpv-map-pane .sw-lp-tile-pill {

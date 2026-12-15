@@ -13,7 +13,7 @@
     "directory": "../../frontend/out",
     "binding": "ASSETS",
     "not_found_handling": "single-page-application",
-    "run_worker_first": ["/api/*", "/media/*"]
+    "run_worker_first": ["/api/*", "/media/*", "/_AMapService/*"]
   },
   "routes": [
     {
@@ -33,8 +33,9 @@
     "MEDIA_PATH_PREFIX": "/media"
   }
   // Required secrets (set once via wrangler so origin URL & keys never enter public git):
-  //   npx wrangler secret put API_ORIGIN           # e.g. https://spotway-api-x8k2.fly.dev
-  //   npx wrangler secret put EDGE_SHARED_SECRET   # same 32+ byte random string set on Fly.io
+  //   npx wrangler secret put API_ORIGIN                # e.g. https://spotway-api-x8k2.fly.dev
+  //   npx wrangler secret put EDGE_SHARED_SECRET        # same 32+ byte random string set on Fly.io
   //   npx wrangler secret put S3_ACCESS_KEY_ID
   //   npx wrangler secret put S3_SECRET_ACCESS_KEY
+  //   npx wrangler secret put AMAP_WEB_JS_SECURITY_CODE # Amap JS API 2.0 jscode (server-side proxy)
 }

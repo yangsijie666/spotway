@@ -2716,8 +2716,32 @@ function transformLng(x: number, y: number): number {
   return ret;
 }
 
-export function wgs84ToGcj02(lat: number, lng: number): { lat: number; lng: number } {
-  if (!isInMainlandChinaOrMacauHK(lat, lng)) return { lat, lng };
+/**
+ * Exact Mainland China GCJ-02 polygon check synced with backend
+ * `backend/internal/infrastructure/place/coord_transform.go` (`IsInMainlandChina`).
+ * Excludes Taiwan, Hong Kong, Macau, Japan, Korea, East China Sea, and neighboring SEA/South Asia.
+ */
+export function isInMainlandChinaGcj02(lat: number, lng: number): boolean {
+  if (lng < 73.5 || lng > 135.1 || lat < 18.1 || lat > 53.6) return false;
+  // Exclude Taiwan
+  if (lat >= 21.8 && lat <= 25.4 && lng >= 119.3 && lng <= 122.2) return false;
+  // Exclude Hong Kong & Macau
+  if (lat >= 22.1 && lat <= 22.56 && lng >= 113.5 && lng <= 114.5) return false;
+  // Exclude Japan west of 135.1°E & Okinawa/Ryukyu
+  if (lng >= 129.4 && lat >= 30.0 && lat <= 38.0) return false;
+  if (lng >= 122.9 && lat >= 24.0 && lat <= 30.2) return false;
+  // Exclude Korean Peninsula & Jeju
+  if (lng >= 124.5 && lng <= 131.2 && lat >= 33.0 && lat <= 40.2) return false;
+  // Exclude East China Sea / Pacific east of Zhejiang-Jiangsu-Shandong coastline
+  if (lat < 37.0 && lng > 123.2) return false;
+  // Exclude northern Southeast Asia
+  if (lat < 21.12 && lng < 108.5) return false;
+  // Exclude Myanmar / Bangladesh / Eastern India west of Yunnan & south of Tibet
+  if (lat < 27.0 && lng < 97.4) return false;
+  return true;
+}
+
+function gcj02Delta(lat: number, lng: number): { dLat: number; dLng: number } {
   let dLat = transformLat(lng - 105.0, lat - 35.0);
   let dLng = transformLng(lng - 105.0, lat - 35.0);
   const radLat = (lat / 180.0) * PI;
@@ -2726,7 +2750,37 @@ export function wgs84ToGcj02(lat: number, lng: number): { lat: number; lng: numb
   const sqrtMagic = Math.sqrt(magic);
   dLat = (dLat * 180.0) / (((A_AXIS * (1 - EE)) / (magic * sqrtMagic)) * PI);
   dLng = (dLng * 180.0) / ((A_AXIS / sqrtMagic) * Math.cos(radLat) * PI);
+  return { dLat, dLng };
+}
+
+export function wgs84ToGcj02(lat: number, lng: number): { lat: number; lng: number } {
+  if (!isInMainlandChinaOrMacauHK(lat, lng)) return { lat, lng };
+  const { dLat, dLng } = gcj02Delta(lat, lng);
   return { lat: lat + dLat, lng: lng + dLng };
+}
+
+/**
+ * WGS-84 -> GCJ-02 conversion aligned with backend `WGS84ToGCJ02` for Amap JS API display.
+ */
+export function wgs84ToGcj02Mainland(lat: number, lng: number): { lat: number; lng: number } {
+  if (!isInMainlandChinaGcj02(lat, lng)) return { lat, lng };
+  const { dLat, dLng } = gcj02Delta(lat, lng);
+  return { lat: lat + dLat, lng: lng + dLng };
+}
+
+/**
+ * Exact iterative GCJ-02 -> WGS-84 inverse aligned with backend `GCJ02ToWGS84` (<1e-7 deg error).
+ */
+export function gcj02ToWgs84Mainland(gcjLat: number, gcjLng: number): { lat: number; lng: number } {
+  if (!isInMainlandChinaGcj02(gcjLat, gcjLng)) return { lat: gcjLat, lng: gcjLng };
+  let wgsLat = gcjLat;
+  let wgsLng = gcjLng;
+  for (let i = 0; i < 4; i += 1) {
+    const est = wgs84ToGcj02Mainland(wgsLat, wgsLng);
+    wgsLat += gcjLat - est.lat;
+    wgsLng += gcjLng - est.lng;
+  }
+  return { lat: wgsLat, lng: wgsLng };
 }
 
 export function gcj02ToBd09(lat: number, lng: number): { lat: number; lng: number } {
