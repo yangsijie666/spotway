@@ -3,158 +3,167 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { TooltipProvider } from "@/components/motion/tooltip";
 import { API_ERROR_CODES, ApiError, spotwayApi } from "@/lib/api";
+import type {
+  CreateSpotwayMapOptions,
+  LatLng,
+  MapMarkerHandle,
+  MapViewportEvents,
+  MapViewportHandle,
+  MarkerOptions,
+} from "@/lib/mapEngine";
 
-// Lightweight Leaflet stub so MapPickerModalInner runs its real search/reverse/confirm flow in JSDOM
-type StubHandlerMap = Map<string, Array<(ev?: unknown) => void>>;
+// Lightweight MapViewportHandle stub so MapPickerModalInner runs its real search/reverse/confirm flow in JSDOM
 let lastStubMap: {
-  emit: (event: string, ev?: unknown) => void;
+  emit: <K extends keyof MapViewportEvents>(
+    event: K,
+    ...args: Parameters<MapViewportEvents[K]>
+  ) => void;
   setPinContained: (contained: boolean) => void;
-} | null = null;
-let lastDraggableMarker: {
-  emit: (event: string, ev?: unknown) => void;
-  setLatLng: (ll: [number, number]) => void;
+  fitBoundsMock: ReturnType<typeof vi.fn>;
 } | null = null;
 
-vi.mock("leaflet", () => {
-  const makeStubMap = () => {
-    let center = { lat: 35.008, lng: 135.762 };
-    let zoom = 14;
+let lastDraggableMarker: {
+  emitDragStart: (pos: LatLng) => void;
+  emitDrag: (pos: LatLng) => void;
+  emitDragEnd: (pos: LatLng) => void;
+} | null = null;
+
+vi.mock("@/lib/mapEngine", async () => {
+  const actual = await vi.importActual<typeof import("@/lib/mapEngine")>(
+    "@/lib/mapEngine",
+  );
+
+  const createStubMap = (opts: CreateSpotwayMapOptions): MapViewportHandle => {
+    let center: LatLng = { ...opts.center };
+    let zoom = opts.zoom;
     let pinContained = true;
-    const handlers: StubHandlerMap = new Map();
-    const map = {
-      getCenter: () => center,
+    let nextId = 1;
+    const fitBoundsMock = vi.fn();
+
+    const listeners: {
+      click: Set<(pos: LatLng) => void>;
+      dragstart: Set<() => void>;
+      moveend: Set<() => void>;
+      zoomend: Set<() => void>;
+    } = {
+      click: new Set(),
+      dragstart: new Set(),
+      moveend: new Set(),
+      zoomend: new Set(),
+    };
+
+    opts.onStatusChange?.({
+      health: "ready",
+      activeEngine: "google",
+      requestedSource: opts.sourceId,
+      fallbackActive: false,
+    });
+
+    const handle: MapViewportHandle = {
+      getCenter: () => ({ ...center }),
       getZoom: () => zoom,
-      getMinZoom: () => 3,
-      getMaxZoom: () => 18,
-      getBounds: () => ({
-        pad: () => ({ contains: () => pinContained }),
-        contains: () => pinContained,
-      }),
-      setView: (latlng: [number, number], z?: number) => {
-        center = { lat: latlng[0], lng: latlng[1] };
-        if (typeof z === "number") zoom = z;
-        handlers.get("moveend")?.forEach((fn) => fn());
-        return map;
+      getMinZoom: () => opts.minZoom ?? 3,
+      getMaxZoom: () => opts.maxZoom ?? 19,
+      setView: (nextCenter, nextZoom) => {
+        center = { ...nextCenter };
+        zoom = nextZoom;
+        listeners.moveend.forEach((fn) => fn());
       },
-      panTo: (latlng: [number, number]) => {
-        center = { lat: latlng[0], lng: latlng[1] };
-        handlers.get("moveend")?.forEach((fn) => fn());
-        return map;
+      panTo: (nextCenter) => {
+        center = { ...nextCenter };
+        listeners.moveend.forEach((fn) => fn());
       },
       panBy: () => {
-        handlers.get("moveend")?.forEach((fn) => fn());
-        return map;
+        listeners.moveend.forEach((fn) => fn());
       },
-      flyTo: (latlng: [number, number], z?: number) => {
-        center = { lat: latlng[0], lng: latlng[1] };
-        if (typeof z === "number") zoom = z;
-        handlers.get("moveend")?.forEach((fn) => fn());
-        return map;
+      fitBounds: (points, fitOpts) => {
+        fitBoundsMock(points, fitOpts);
       },
-      fitBounds: () => map,
-      project: () => ({ x: 0, y: 0 }),
-      unproject: () => center,
-      stop: () => map,
-      invalidateSize: () => map,
-      remove: () => undefined,
-      addLayer: () => map,
-      removeLayer: () => map,
-      hasLayer: () => false,
-      on: (event: string, fn: (ev?: unknown) => void) => {
-        const list = handlers.get(event) ?? [];
-        list.push(fn);
-        handlers.set(event, list);
-        return map;
+      zoomIn: () => {
+        zoom += 1;
+        listeners.zoomend.forEach((fn) => fn());
       },
-      off: () => map,
-      addControl: () => map,
-      removeControl: () => map,
+      zoomOut: () => {
+        zoom -= 1;
+        listeners.zoomend.forEach((fn) => fn());
+      },
+      stop: () => undefined,
+      invalidateSize: () => undefined,
+      isLatLngInBounds: () => pinContained,
+      project: (pos, z) => actual.projectLatLng(pos, z ?? zoom),
+      unproject: (pt, z) => actual.unprojectPoint(pt, z ?? zoom),
+      addMarker: (mOpts: MarkerOptions): MapMarkerHandle => {
+        let pos = { ...mOpts.position };
+        const id = `stub_m_${nextId++}`;
+        if (mOpts.draggable) {
+          lastDraggableMarker = {
+            emitDragStart: (next) => {
+              pos = { ...next };
+              mOpts.onDragStart?.(next);
+            },
+            emitDrag: (next) => {
+              pos = { ...next };
+              mOpts.onDrag?.(next);
+            },
+            emitDragEnd: (next) => {
+              pos = { ...next };
+              mOpts.onDragEnd?.(next);
+            },
+          };
+        }
+        return {
+          id,
+          setPosition: (next) => {
+            pos = { ...next };
+          },
+          getPosition: () => ({ ...pos }),
+          setIcon: () => undefined,
+          setZIndex: () => undefined,
+          setOpacity: () => undefined,
+          setTooltip: () => undefined,
+          getElement: () => null,
+          remove: () => undefined,
+        };
+      },
+      addPolyline: () => ({
+        id: `stub_p_${nextId++}`,
+        setPath: () => undefined,
+        remove: () => undefined,
+      }),
+      clearOverlays: () => undefined,
+      setSource: () => undefined,
+      on: (event, fn) => {
+        const set = listeners[event] as Set<typeof fn>;
+        set.add(fn);
+        return () => set.delete(fn);
+      },
+      destroy: () => undefined,
     };
+
     lastStubMap = {
-      emit: (event, ev) => {
-        handlers.get(event)?.forEach((fn) => fn(ev));
+      emit: (event, ...args) => {
+        if (event === "click") {
+          listeners.click.forEach((fn) => fn(args[0] as LatLng));
+        } else if (event === "dragstart") {
+          listeners.dragstart.forEach((fn) => fn());
+        } else if (event === "moveend") {
+          listeners.moveend.forEach((fn) => fn());
+        } else if (event === "zoomend") {
+          listeners.zoomend.forEach((fn) => fn());
+        }
       },
       setPinContained: (contained) => {
         pinContained = contained;
       },
+      fitBoundsMock,
     };
-    return map;
+
+    return handle;
   };
 
-  const makeMarker = (latlng: [number, number], opts?: { draggable?: boolean }) => {
-    let pos = { lat: latlng[0], lng: latlng[1] };
-    const mHandlers: StubHandlerMap = new Map();
-    const markerObj = {
-      addTo: () => markerObj,
-      setLatLng: (next: [number, number]) => {
-        pos = { lat: next[0], lng: next[1] };
-        return markerObj;
-      },
-      getLatLng: () => pos,
-      getElement: () => null,
-      setIcon: () => markerObj,
-      setZIndexOffset: () => markerObj,
-      on: (event: string, fn: (ev?: unknown) => void) => {
-        const list = mHandlers.get(event) ?? [];
-        list.push(fn);
-        mHandlers.set(event, list);
-        return markerObj;
-      },
-    };
-    if (opts?.draggable) {
-      lastDraggableMarker = {
-        emit: (event, ev) => {
-          mHandlers.get(event)?.forEach((fn) => fn(ev));
-        },
-        setLatLng: (next) => {
-          pos = { lat: next[0], lng: next[1] };
-        },
-      };
-    }
-    return markerObj;
-  };
-
-  const polylineObj = {
-    addTo: () => polylineObj,
-    setLatLngs: () => polylineObj,
-  };
-  const tileLayerObj = {
-    addTo: () => tileLayerObj,
-    on: () => tileLayerObj,
-    off: () => tileLayerObj,
-    remove: () => undefined,
-  };
-  const attributionObj = {
-    addTo: () => attributionObj,
-    remove: () => undefined,
-    setPrefix: () => attributionObj,
-    addAttribution: () => attributionObj,
-    _attributions: {},
-  };
-
-  const L = {
-    map: vi.fn(() => makeStubMap()),
-    divIcon: vi.fn((opts) => opts),
-    marker: vi.fn((latlng: [number, number], opts?: { draggable?: boolean }) =>
-      makeMarker(latlng, opts),
-    ),
-    polyline: vi.fn(() => polylineObj),
-    tileLayer: vi.fn(() => tileLayerObj),
-    latLngBounds: vi.fn(() => ({})),
-    point: vi.fn((x: number, y: number) => ({ x, y })),
-    control: { attribution: vi.fn(() => attributionObj) },
-    DomEvent: { stopPropagation: vi.fn() },
-  };
-  return { default: L };
-});
-
-vi.mock("@/lib/mapTiles", async () => {
-  const actual = await vi.importActual<typeof import("@/lib/mapTiles")>(
-    "@/lib/mapTiles",
-  );
   return {
     ...actual,
-    attachManagedTileLayer: vi.fn(() => ({ cleanup: vi.fn() })),
+    createSpotwayMap: vi.fn(createStubMap),
   };
 });
 
@@ -164,6 +173,8 @@ describe("MapPickerModal place proxy integration & 50001 fallback (T13)", () => 
   beforeEach(() => {
     vi.restoreAllMocks();
     vi.useFakeTimers();
+    lastStubMap = null;
+    lastDraggableMarker = null;
   });
 
   afterEach(() => {
@@ -309,9 +320,6 @@ describe("MapPickerModal place proxy integration & 50001 fallback (T13)", () => 
   });
 
   it("ignores intercontinental outliers during fitBounds so map stays focused locally", async () => {
-    const L = (await import("leaflet")).default;
-    (L.latLngBounds as ReturnType<typeof vi.fn>).mockClear();
-
     vi.spyOn(spotwayApi, "searchPlaces").mockResolvedValueOnce({
       provider_used: "google",
       candidates: [
@@ -359,8 +367,8 @@ describe("MapPickerModal place proxy integration & 50001 fallback (T13)", () => 
       await Promise.resolve();
     });
 
-    // Only 1 local candidate is within 150km of the anchor -> must NOT call latLngBounds across continents!
-    expect(L.latLngBounds).not.toHaveBeenCalled();
+    // Only 1 local candidate is within 150km of the anchor -> must NOT call fitBounds across continents!
+    expect(lastStubMap?.fitBoundsMock).not.toHaveBeenCalled();
   });
 
   it("keeps selected pin untouched when panning map, surfaces return pill when off-screen, and moves pin on click or drag", async () => {
@@ -414,7 +422,7 @@ describe("MapPickerModal place proxy integration & 50001 fallback (T13)", () => 
     // Clicking the map explicitly drops the pin there and reverse-geocodes that coordinate
     await act(async () => {
       lastStubMap?.setPinContained(true);
-      lastStubMap?.emit("click", { latlng: { lat: 35.012, lng: 135.771 } });
+      lastStubMap?.emit("click", { lat: 35.012, lng: 135.771 });
       await Promise.resolve();
       vi.advanceTimersByTime(180);
     });
@@ -432,14 +440,13 @@ describe("MapPickerModal place proxy integration & 50001 fallback (T13)", () => 
       timezone: "Asia/Tokyo",
     });
     await act(async () => {
-      lastDraggableMarker?.emit("dragstart");
-      lastDraggableMarker?.setLatLng([35.009, 135.772]);
-      lastDraggableMarker?.emit("drag");
+      lastDraggableMarker?.emitDragStart({ lat: 35.012, lng: 135.771 });
+      lastDraggableMarker?.emitDrag({ lat: 35.009, lng: 135.772 });
     });
     expect(screen.getByText("松手以更新标点位置")).toBeInTheDocument();
 
     await act(async () => {
-      lastDraggableMarker?.emit("dragend");
+      lastDraggableMarker?.emitDragEnd({ lat: 35.009, lng: 135.772 });
       await Promise.resolve();
       vi.advanceTimersByTime(180);
     });

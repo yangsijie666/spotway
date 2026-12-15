@@ -1,24 +1,28 @@
 "use client";
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import L from 'leaflet';
 import { AlertCircle, Minus, Plus, RefreshCw, Scan } from 'lucide-react';
 import { CopyButton } from '@/components/CopyButton';
 import { Tooltip } from '@/components/motion/tooltip';
 import { BeModal } from '@/components/ui/BeModal';
 import { MapSourceSwitcher } from '@/components/MapSourceSwitcher';
 import {
-  attachManagedTileLayer,
+  createSpotwayMap,
+  type LatLng,
+  type MapEngineStatus,
+  type MapMarkerHandle,
+  type MapViewportHandle,
+  type MarkerIconSpec,
+} from '@/lib/mapEngine';
+import {
+  getAlternateProviderSource,
+  getMapProvider,
   getMapStyle,
   getMapTileSource,
-  getNextFallbackSource,
-  hasUserSavedMapTileSource,
   loadSavedMapTileSource,
   saveMapTileSource,
   subscribeMapTileSource,
-  type AttachedTileLayerHandle,
   type MapTileSourceId,
-  type TileHealth,
 } from '@/lib/mapTiles';
 import type { BackupLocation } from '../domain/types';
 import { haversineMeters, prefersReducedMotion } from '../domain/helpers';
@@ -69,61 +73,60 @@ function formatDistanceFromMain(meters: number): string {
   return `${Math.round(km)}km`;
 }
 
-function buildPreviewPinIcon(label: string, isMain: boolean, isHighlighted: boolean) {
+function buildPreviewPinIcon(
+  label: string,
+  isMain: boolean,
+  isHighlighted: boolean,
+): MarkerIconSpec {
   const cls = [
     'sw-lpv-pin',
     isMain ? 'sw-lpv-pin--main' : 'sw-lpv-pin--backup',
   ].join(' ');
-  return L.divIcon({
+  return {
     className: 'sw-map-pin-anchor',
     html: `<div class="${cls}"${isHighlighted ? ' data-active="true"' : ''}>${label}</div>`,
-    iconSize: [0, 0],
-    iconAnchor: [0, 0],
-  });
+    size: [0, 0],
+    anchor: [0, 0],
+  };
 }
 
 export const LocationPreviewModal: React.FC<Props> = ({ state, onClose }) => {
   const mapElRef = useRef<HTMLDivElement | null>(null);
-  const mapRef = useRef<L.Map | null>(null);
-  const tileHandleRef = useRef<AttachedTileLayerHandle | null>(null);
-  const attributionRef = useRef<L.Control.Attribution | null>(null);
-  const markersRef = useRef<Map<string, L.Marker>>(new Map());
+  const mapRef = useRef<MapViewportHandle | null>(null);
+  const markersRef = useRef<Map<string, MapMarkerHandle>>(new Map());
   const cardRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
-  const allBoundsRef = useRef<L.LatLngBounds | null>(null);
-  const triedSourcesRef = useRef<Set<MapTileSourceId>>(new Set());
-  const allowAutoFallbackRef = useRef<boolean>(!hasUserSavedMapTileSource());
+  const allPointsRef = useRef<LatLng[]>([]);
 
   const [tileSource, setTileSource] = useState<MapTileSourceId>(() =>
     loadSavedMapTileSource(),
   );
-  const [tileHealth, setTileHealth] = useState<TileHealth>('loading');
-  const [mapReadySeq, setMapReadySeq] = useState(0);
+  const tileSourceRef = useRef<MapTileSourceId>(tileSource);
+  tileSourceRef.current = tileSource;
+  const [engineStatus, setEngineStatus] = useState<MapEngineStatus>({
+    health: 'loading',
+    activeEngine: getMapProvider(tileSource),
+    requestedSource: tileSource,
+    fallbackActive: false,
+  });
   const [retryTileSeq, setRetryTileSeq] = useState(0);
+  const prevRetrySeqRef = useRef(0);
   const [hoveredId, setHoveredId] = useState<string | null>(null);
 
   useEffect(
     () =>
       subscribeMapTileSource((nextId) => {
-        allowAutoFallbackRef.current = false;
         setTileSource(nextId);
       }),
     [],
   );
 
   const handleManualTileSourceChange = (nextId: MapTileSourceId) => {
-    allowAutoFallbackRef.current = false;
-    triedSourcesRef.current = new Set([nextId]);
     setTileSource(nextId);
     saveMapTileSource(nextId);
   };
 
   const handleCycleFallbackSource = () => {
-    allowAutoFallbackRef.current = false;
-    const next =
-      getNextFallbackSource(tileSource, triedSourcesRef.current) ||
-      getNextFallbackSource(tileSource, new Set([tileSource]));
-    if (!next) return;
-    triedSourcesRef.current.add(next);
+    const next = getAlternateProviderSource(tileSourceRef.current);
     setTileSource(next);
     saveMapTileSource(next);
   };
@@ -200,7 +203,7 @@ export const LocationPreviewModal: React.FC<Props> = ({ state, onClose }) => {
   const focusPoint = useCallback((pt: PreviewPoint) => {
     if (!mapRef.current) return;
     const targetZoom = Math.max(mapRef.current.getZoom(), 16);
-    mapRef.current.setView([pt.lat, pt.lng], targetZoom, {
+    mapRef.current.setView({ lat: pt.lat, lng: pt.lng }, targetZoom, {
       animate: !prefersReducedMotion(),
     });
   }, []);
@@ -210,34 +213,27 @@ export const LocationPreviewModal: React.FC<Props> = ({ state, onClose }) => {
 
     const initialTarget =
       (state.initialFocusId && points.find((p) => p.id === state.initialFocusId)) || points[0];
-    triedSourcesRef.current = new Set([loadSavedMapTileSource()]);
-    allowAutoFallbackRef.current = !hasUserSavedMapTileSource();
+    const initialSource = loadSavedMapTileSource(initialTarget.lat, initialTarget.lng);
+    setTileSource(initialSource);
+    tileSourceRef.current = initialSource;
 
     const timer = window.setTimeout(() => {
       if (!mapElRef.current) return;
-      if (tileHandleRef.current) {
-        tileHandleRef.current.cleanup();
-        tileHandleRef.current = null;
-      }
       if (mapRef.current) {
-        mapRef.current.stop();
-        mapRef.current.off();
-        mapRef.current.remove();
+        mapRef.current.destroy();
         mapRef.current = null;
-        attributionRef.current = null;
       }
       markersRef.current.clear();
 
-      const map = L.map(mapElRef.current, {
-        zoomControl: false,
-        attributionControl: false,
+      const map = createSpotwayMap({
+        container: mapElRef.current,
+        center: { lat: initialTarget.lat, lng: initialTarget.lng },
+        zoom: 16,
         minZoom: 3,
         maxZoom: 19,
-      }).setView([initialTarget.lat, initialTarget.lng], 16);
-
-      const attr = L.control.attribution({ position: 'bottomleft', prefix: false });
-      attr.addTo(map);
-      attributionRef.current = attr;
+        sourceId: initialSource,
+        onStatusChange: setEngineStatus,
+      });
 
       const syncZoomBounds = () => {
         setCanZoomIn(map.getZoom() < map.getMaxZoom());
@@ -246,113 +242,73 @@ export const LocationPreviewModal: React.FC<Props> = ({ state, onClose }) => {
       syncZoomBounds();
       map.on('zoomend', syncZoomBounds);
 
-      const latLngs: L.LatLngExpression[] = [];
+      const latLngs: LatLng[] = [];
       points.forEach((pt) => {
-        latLngs.push([pt.lat, pt.lng]);
+        latLngs.push({ lat: pt.lat, lng: pt.lng });
         const isAct = pt.id === initialTarget.id;
-        const marker = L.marker([pt.lat, pt.lng], {
+        const marker = map.addMarker({
+          position: { lat: pt.lat, lng: pt.lng },
           icon: buildPreviewPinIcon(pt.pinLabel, pt.kind === 'main', isAct),
           alt: `${pt.badgeLabel}：${pt.name}`,
           title: pt.name,
-          zIndexOffset: isAct ? 1000 : pt.kind === 'main' ? 500 : 100,
-        }).addTo(map);
-
-        marker.on('click', () => {
-          setActiveId(pt.id);
-          focusPoint(pt);
-          const cardEl = cardRefs.current.get(pt.id);
-          cardEl?.scrollIntoView({
-            block: 'nearest',
-            behavior: prefersReducedMotion() ? 'auto' : 'smooth',
-          });
+          zIndex: isAct ? 1000 : pt.kind === 'main' ? 500 : 100,
+          onClick: () => {
+            setActiveId(pt.id);
+            focusPoint(pt);
+            const cardEl = cardRefs.current.get(pt.id);
+            cardEl?.scrollIntoView({
+              block: 'nearest',
+              behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+            });
+          },
+          onMouseEnter: () => setHoveredId(pt.id),
+          onMouseLeave: () =>
+            setHoveredId((curr) => (curr === pt.id ? null : curr)),
         });
-        marker.on('mouseover', () => setHoveredId(pt.id));
-        marker.on('mouseout', () =>
-          setHoveredId((curr) => (curr === pt.id ? null : curr)),
-        );
         markersRef.current.set(pt.id, marker);
       });
 
       if (state.mode === 'transport' && latLngs.length >= 2) {
-        L.polyline(latLngs.slice(0, 2), {
+        map.addPolyline({
+          path: latLngs.slice(0, 2),
           color: '#7C3AED',
           weight: 2.6,
           dashArray: '6 6',
           opacity: 0.85,
-        }).addTo(map);
+        });
       }
 
-      allBoundsRef.current = latLngs.length > 0 ? L.latLngBounds(latLngs) : null;
+      allPointsRef.current = latLngs;
       mapRef.current = map;
       map.invalidateSize();
-      setMapReadySeq((n) => n + 1);
 
-      if (points.length > 1 && (state.mode === 'transport' || !state.initialFocusId) && allBoundsRef.current) {
-        map.fitBounds(allBoundsRef.current, { padding: [56, 56], maxZoom: 16 });
+      if (points.length > 1 && (state.mode === 'transport' || !state.initialFocusId)) {
+        map.fitBounds(latLngs, { padding: [56, 56], maxZoom: 16 });
       } else {
-        map.setView([initialTarget.lat, initialTarget.lng], 16);
+        map.setView({ lat: initialTarget.lat, lng: initialTarget.lng }, 16, { animate: false });
       }
     }, 80);
 
     return () => {
       window.clearTimeout(timer);
-      if (tileHandleRef.current) {
-        tileHandleRef.current.cleanup();
-        tileHandleRef.current = null;
-      }
       if (mapRef.current) {
-        mapRef.current.stop();
-        mapRef.current.off();
-        mapRef.current.remove();
+        mapRef.current.destroy();
         mapRef.current = null;
-        attributionRef.current = null;
       }
       markersRef.current.clear();
-      allBoundsRef.current = null;
+      allPointsRef.current = [];
     };
   }, [state, points, focusPoint]);
 
   useEffect(() => {
     const map = mapRef.current;
-    if (!state || !map) return undefined;
-
-    if (tileHandleRef.current) {
-      tileHandleRef.current.cleanup();
-      tileHandleRef.current = null;
-    }
-
-    const spec = getMapTileSource(tileSource);
-    const attr = attributionRef.current;
-    if (attr) {
-      (attr as unknown as { _attributions: Record<string, number> })._attributions = {};
-      attr.addAttribution(spec.attribution);
-    }
-
-    const handle = attachManagedTileLayer(map, tileSource, (health) => {
-      setTileHealth(health);
-      if (health === 'error') {
-        triedSourcesRef.current.add(tileSource);
-        if (allowAutoFallbackRef.current) {
-          allowAutoFallbackRef.current = false;
-          const fallback = getNextFallbackSource(tileSource, triedSourcesRef.current);
-          if (fallback) {
-            triedSourcesRef.current.add(fallback);
-            setTileSource(fallback);
-          }
-        }
-      }
-    });
-    tileHandleRef.current = handle;
+    if (!state || !map) return;
+    const isRetry = retryTileSeq !== prevRetrySeqRef.current;
+    prevRetrySeqRef.current = retryTileSeq;
+    map.setSource(tileSource, { retry: isRetry });
     setCanZoomIn(map.getZoom() < map.getMaxZoom());
     setCanZoomOut(map.getZoom() > map.getMinZoom());
-
-    return () => {
-      handle.cleanup();
-      if (tileHandleRef.current === handle) {
-        tileHandleRef.current = null;
-      }
-    };
-  }, [state, tileSource, mapReadySeq, retryTileSeq]);
+  }, [state, tileSource, retryTileSeq]);
 
   useEffect(() => {
     if (!mapRef.current || !points.length) return;
@@ -362,7 +318,7 @@ export const LocationPreviewModal: React.FC<Props> = ({ state, onClose }) => {
       const isAct = pt.id === activeId;
       const isHov = pt.id === hoveredId;
       marker.setIcon(buildPreviewPinIcon(pt.pinLabel, pt.kind === 'main', isAct || isHov));
-      marker.setZIndexOffset(isHov ? 1200 : isAct ? 1000 : pt.kind === 'main' ? 500 : 100);
+      marker.setZIndex(isHov ? 1200 : isAct ? 1000 : pt.kind === 'main' ? 500 : 100);
     });
   }, [activeId, hoveredId, points]);
 
@@ -372,8 +328,8 @@ export const LocationPreviewModal: React.FC<Props> = ({ state, onClose }) => {
   };
 
   const handleFitAll = () => {
-    if (mapRef.current && allBoundsRef.current) {
-      mapRef.current.fitBounds(allBoundsRef.current, {
+    if (mapRef.current && allPointsRef.current.length > 0) {
+      mapRef.current.fitBounds(allPointsRef.current, {
         padding: [56, 56],
         maxZoom: 16,
         animate: !prefersReducedMotion(),
@@ -500,10 +456,10 @@ export const LocationPreviewModal: React.FC<Props> = ({ state, onClose }) => {
               aria-label="地点地图预览"
             />
 
-            {tileHealth === 'error' && (
+            {engineStatus.health === 'error' ? (
               <div className="sw-lp-tile-pill sw-lp-tile-pill--warn" role="alert">
                 <AlertCircle className="size-3.5 shrink-0" aria-hidden="true" />
-                <span>{getMapTileSource(tileSource).shortLabel} 瓦片暂不可用</span>
+                <span>底图加载受限</span>
                 <button
                   type="button"
                   className="sw-lp-tile-switch-btn"
@@ -520,7 +476,32 @@ export const LocationPreviewModal: React.FC<Props> = ({ state, onClose }) => {
                   <span>换底图</span>
                 </button>
               </div>
-            )}
+            ) : engineStatus.fallbackActive && engineStatus.health === 'ready' ? (
+              <div className="sw-lp-tile-pill sw-lp-tile-pill--info" role="status">
+                <span>
+                  {engineStatus.fallbackReason === 'missing_key'
+                    ? '当前使用备用底图'
+                    : `${getMapTileSource(tileSource).shortLabel} 暂不可用 · 已切至备用底图`}
+                </span>
+                {engineStatus.fallbackReason !== 'missing_key' && (
+                  <button
+                    type="button"
+                    className="sw-lp-tile-switch-btn"
+                    onClick={() => setRetryTileSeq((n) => n + 1)}
+                  >
+                    <RefreshCw className="size-3" aria-hidden="true" />
+                    <span>重试</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="sw-lp-tile-switch-btn"
+                  onClick={handleCycleFallbackSource}
+                >
+                  <span>换底图</span>
+                </button>
+              </div>
+            ) : null}
 
             <div className="sw-lp-layer-ctrl">
               <MapSourceSwitcher

@@ -1,7 +1,6 @@
 "use client";
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import L from 'leaflet';
 import {
   ArrowLeftRight,
   BedDouble,
@@ -33,19 +32,22 @@ import { NavigationDropdown } from '@/components/NavigationDropdown';
 import { OpenHoursCompactDisplay } from '@/components/OpenHoursCompactDisplay';
 import { RatingStampBadge } from '@/components/RatingControl';
 import {
-  attachManagedTileLayer,
+  createSpotwayMap,
+  type LatLng,
+  type MapEngineStatus,
+  type MapMarkerHandle,
+  type MapViewportHandle,
+  type MarkerIconSpec,
+} from '@/lib/mapEngine';
+import {
   composeMapTileSource,
   getMapProvider,
   getMapStyle,
   getMapTileSource,
-  getNextFallbackSource,
-  hasUserSavedMapTileSource,
   loadSavedMapTileSource,
   saveMapTileSource,
   subscribeMapTileSource,
-  type AttachedTileLayerHandle,
   type MapTileSourceId,
-  type TileHealth,
 } from '@/lib/mapTiles';
 import { computeCrossTzElapsed, getTransportTimezoneSummary } from '@/lib/timezone';
 import type {
@@ -204,7 +206,7 @@ function buildPinIcon(opts: {
   isDimmed?: boolean;
   hasAlert?: boolean;
   variant?: 'default' | 'dest';
-}) {
+}): MarkerIconSpec {
   const {
     seq,
     isUntimed,
@@ -223,65 +225,65 @@ function buildPinIcon(opts: {
   const alertAttr = hasAlert ? ' data-alert="true"' : '';
 
   if (variant === 'dest') {
-    return L.divIcon({
+    return {
       className: '',
       html: `<div class="sw-map-pin" data-variant="dest"${actAttr}${dimAttr}>终</div>`,
-      iconSize: [28, 26],
-      iconAnchor: [14, 13],
-    });
+      size: [28, 26],
+      anchor: [14, 13],
+    };
   }
   if (isTransport) {
     const glyph = isFlight
       ? `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.8 19.2 16 11l3.5-3.5C21 6 21.5 4 21 3c-1-.5-3 0-4.5 1.5L13 8 4.8 6.2c-.5-.1-.9.1-1.1.5l-.3.5c-.2.5-.1 1 .3 1.3L9 12l-2 3H4l-1 1 3 2 2 3 1-1v-3l3-2 3.5 5.3c.3.4.8.5 1.3.3l.5-.2c.4-.3.6-.7.5-1.2z"/></svg>`
       : `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3.1V7a4 4 0 0 0 8 0V3.1"/><path d="m9 15-1-1"/><path d="m15 15 1-1"/><path d="M9 19c-2.8 0-5-2.2-5-5v-4a8 8 0 0 1 16 0v4c0 2.8-2.2 5-5 5Z"/><path d="m8 19-2 3"/><path d="m16 19 2 3"/></svg>`;
-    return L.divIcon({
+    return {
       className: '',
       html: `<div class="sw-map-pin" data-transport="true"${actAttr}${dimAttr}${alertAttr}>${glyph}</div>`,
-      iconSize: [28, 28],
-      iconAnchor: [14, 14],
-    });
+      size: [28, 28],
+      anchor: [14, 14],
+    };
   }
   if (isStaying) {
     const bedGlyph = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 20v-8a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v8"/><path d="M4 10V6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v4"/><path d="M12 4v6"/><path d="M2 18h20"/></svg>`;
-    return L.divIcon({
+    return {
       className: '',
       html: `<div class="sw-map-pin" data-stay="true"${actAttr}${dimAttr}${alertAttr}>${bedGlyph}</div>`,
-      iconSize: [28, 28],
-      iconAnchor: [14, 14],
-    });
+      size: [28, 28],
+      anchor: [14, 14],
+    };
   }
   if (isUntimed) {
-    return L.divIcon({
+    return {
       className: '',
       html: `<div class="sw-map-pin" data-untimed="true"${actAttr}${dimAttr}${alertAttr} style="--cat-dot:${catColor}"><span class="sw-map-pin-untimed-core" aria-hidden="true"></span></div>`,
-      iconSize: [26, 26],
-      iconAnchor: [13, 13],
-    });
+      size: [26, 26],
+      anchor: [13, 13],
+    };
   }
-  return L.divIcon({
+  return {
     className: '',
     html: `<div class="sw-map-pin"${actAttr}${dimAttr}${alertAttr} style="--cat-dot:${catColor}"><span>${seq}</span><span class="sw-map-pin-cat-dot" aria-hidden="true"></span></div>`,
-    iconSize: [28, 28],
-    iconAnchor: [14, 14],
-  });
+    size: [28, 28],
+    anchor: [14, 14],
+  };
 }
 
-function buildClusterIcon(count: number, hasAlert: boolean) {
-  return L.divIcon({
+function buildClusterIcon(count: number, hasAlert: boolean): MarkerIconSpec {
+  return {
     className: '',
     html: `<div class="sw-map-cluster-pin"${hasAlert ? ' data-alert="true"' : ''}>+${count}</div>`,
-    iconSize: [34, 34],
-    iconAnchor: [17, 17],
-  });
+    size: [34, 34],
+    anchor: [17, 17],
+  };
 }
 
-function buildBackupPinIcon(idx: number) {
-  return L.divIcon({
+function buildBackupPinIcon(idx: number): MarkerIconSpec {
+  return {
     className: '',
     html: `<div class="sw-map-backup-pin">备${idx + 1}</div>`,
-    iconSize: [26, 22],
-    iconAnchor: [13, 11],
-  });
+    size: [26, 22],
+    anchor: [13, 11],
+  };
 }
 
 function scrollTimelineStopNearest(itemId: string) {
@@ -309,22 +311,20 @@ export const ScheduleRouteMapInner: React.FC<ScheduleRouteMapProps> = ({
   onOpenEnqueuePopup: _onOpenEnqueuePopup,
 }) => {
   const mapElRef = useRef<HTMLDivElement | null>(null);
-  const mapRef = useRef<L.Map | null>(null);
-  const tileHandleRef = useRef<AttachedTileLayerHandle | null>(null);
-  const attributionRef = useRef<L.Control.Attribution | null>(null);
+  const mapRef = useRef<MapViewportHandle | null>(null);
   const markersRef = useRef<
     Map<
       string,
       {
-        marker: L.Marker;
-        destMarker?: L.Marker;
+        marker: MapMarkerHandle;
+        destMarker?: MapMarkerHandle;
         stop: PlottedStop;
       }
     >
   >(new Map());
-  const spiderfyLayersRef = useRef<L.Layer[]>([]);
-  const backupLayersRef = useRef<L.Layer[]>([]);
-  const boundsRef = useRef<L.LatLngBounds | null>(null);
+  const spiderfyLayersRef = useRef<Array<{ remove: () => void }>>([]);
+  const backupLayersRef = useRef<Array<{ remove: () => void }>>([]);
+  const boundsPointsRef = useRef<LatLng[]>([]);
   const prevCoordSigRef = useRef<string>('');
   const pendingFitRef = useRef<boolean>(false);
   const highlightedRef = useRef<string | null>(highlightedItemId);
@@ -418,16 +418,19 @@ export const ScheduleRouteMapInner: React.FC<ScheduleRouteMapProps> = ({
     setFocusedBackupId(null);
   }, [highlightedItemId]);
 
-  const triedSourcesRef = useRef<Set<MapTileSourceId>>(
-    new Set([loadSavedMapTileSource(firstCoord?.lat, firstCoord?.lng)]),
-  );
-  const allowAutoFallbackRef = useRef<boolean>(!hasUserSavedMapTileSource());
-
   const [tileSource, setTileSource] = useState<MapTileSourceId>(() =>
     loadSavedMapTileSource(firstCoord?.lat, firstCoord?.lng),
   );
-  const [tileHealth, setTileHealth] = useState<TileHealth>('ready');
+  const tileSourceRef = useRef<MapTileSourceId>(tileSource);
+  tileSourceRef.current = tileSource;
+  const [engineStatus, setEngineStatus] = useState<MapEngineStatus>({
+    health: 'ready',
+    activeEngine: getMapProvider(tileSource),
+    requestedSource: tileSource,
+    fallbackActive: false,
+  });
   const [tileRetrySeq, setTileRetrySeq] = useState(0);
+  const prevRetrySeqRef = useRef(0);
   const [mapReadySeq, setMapReadySeq] = useState(0);
   const [zoomState, setZoomState] = useState<{ zoom: number; min: number; max: number }>({
     zoom: 14,
@@ -445,15 +448,12 @@ export const ScheduleRouteMapInner: React.FC<ScheduleRouteMapProps> = ({
   useEffect(
     () =>
       subscribeMapTileSource((nextId) => {
-        allowAutoFallbackRef.current = false;
         setTileSource(nextId);
       }),
     [],
   );
 
   const handleManualTileSourceChange = (nextId: MapTileSourceId) => {
-    allowAutoFallbackRef.current = false;
-    triedSourcesRef.current = new Set([nextId]);
     setTileSource(nextId);
     saveMapTileSource(nextId);
   };
@@ -569,9 +569,9 @@ export const ScheduleRouteMapInner: React.FC<ScheduleRouteMapProps> = ({
   plottedRef.current = plotted;
 
   /** Zoom-aware clustering (5+ tight stops at low zoom -> cluster badge) & radial spiderfy (2-4 tight stops) */
-  const applyDynamicSpiderfy = useCallback((map: L.Map) => {
+  const applyDynamicSpiderfy = useCallback((map: MapViewportHandle) => {
     spiderfyLayersRef.current.forEach((layer) => {
-      if (map.hasLayer(layer)) map.removeLayer(layer);
+      layer.remove();
     });
     spiderfyLayersRef.current = [];
 
@@ -579,7 +579,7 @@ export const ScheduleRouteMapInner: React.FC<ScheduleRouteMapProps> = ({
     if (stops.length === 0) return;
 
     const currentZoom = map.getZoom();
-    const points = stops.map((s) => map.latLngToLayerPoint([s.rawLat, s.rawLng]));
+    const points = stops.map((s) => map.project({ lat: s.rawLat, lng: s.rawLng }, currentZoom));
     const visited = new Set<number>();
     const PX_THRESH = 28;
 
@@ -598,53 +598,52 @@ export const ScheduleRouteMapInner: React.FC<ScheduleRouteMapProps> = ({
         visited.add(i);
         const entry = markersRef.current.get(stops[i].item.id);
         if (entry) {
-          entry.marker.setLatLng([stops[i].rawLat, stops[i].rawLng]);
+          entry.marker.setPosition({ lat: stops[i].rawLat, lng: stops[i].rawLng });
           entry.marker.setOpacity(1);
         }
       } else if (cluster.length >= 5 && currentZoom < 16) {
         // Dense multi-stop cluster at overview zoom -> clean interactive +N cluster marker
         const cx = cluster.reduce((sum, idx) => sum + points[idx].x, 0) / cluster.length;
         const cy = cluster.reduce((sum, idx) => sum + points[idx].y, 0) / cluster.length;
-        const centerLatLng = map.layerPointToLatLng(L.point(cx, cy));
-        const clusterLatLngs: L.LatLngExpression[] = [];
+        const centerLatLng = map.unproject({ x: cx, y: cy }, currentZoom);
+        const clusterLatLngs: LatLng[] = [];
         let hasAlert = false;
-        const names: string[] = [];
 
         cluster.forEach((idx) => {
           visited.add(idx);
           const stop = stops[idx];
           if (stopAlertMapRef.current.has(stop.item.id)) hasAlert = true;
-          names.push(stop.item.name);
-          clusterLatLngs.push([stop.rawLat, stop.rawLng]);
+          clusterLatLngs.push({ lat: stop.rawLat, lng: stop.rawLng });
           const entry = markersRef.current.get(stop.item.id);
           if (entry) {
-            entry.marker.setLatLng([stop.rawLat, stop.rawLng]);
+            entry.marker.setPosition({ lat: stop.rawLat, lng: stop.rawLng });
             entry.marker.setOpacity(0);
           }
         });
 
-        const clusterMarker = L.marker(centerLatLng, {
+        const clusterMarker = map.addMarker({
+          position: centerLatLng,
           icon: buildClusterIcon(cluster.length, hasAlert),
-          zIndexOffset: 700,
-        }).addTo(map);
-        clusterMarker.bindTooltip(
-          `${cluster.length} 处地点聚集 · 点击放大展开`,
-          { direction: 'top', offset: [0, -16], className: 'sw-map-pin-tooltip' },
-        );
-        clusterMarker.on('click', (ev) => {
-          L.DomEvent.stopPropagation(ev);
-          const b = L.latLngBounds(clusterLatLngs);
-          if (b.getNorthEast().equals(b.getSouthWest())) {
-            map.setView(centerLatLng, Math.min(18, Math.max(currentZoom + 2, 16)), {
-              animate: !prefersReducedMotion(),
-            });
-          } else {
-            map.fitBounds(b, {
-              padding: [56, 56],
-              maxZoom: 17,
-              animate: !prefersReducedMotion(),
-            });
-          }
+          zIndex: 700,
+          tooltip: `${cluster.length} 处地点聚集 · 点击放大展开`,
+          onClick: () => {
+            const lats = clusterLatLngs.map((pt) => pt.lat);
+            const lngs = clusterLatLngs.map((pt) => pt.lng);
+            const isSamePoint =
+              Math.max(...lats) - Math.min(...lats) < 1e-6 &&
+              Math.max(...lngs) - Math.min(...lngs) < 1e-6;
+            if (isSamePoint) {
+              map.setView(centerLatLng, Math.min(18, Math.max(currentZoom + 2, 16)), {
+                animate: !prefersReducedMotion(),
+              });
+            } else {
+              map.fitBounds(clusterLatLngs, {
+                padding: [56, 56],
+                maxZoom: 17,
+                animate: !prefersReducedMotion(),
+              });
+            }
+          },
         });
         spiderfyLayersRef.current.push(clusterMarker);
       } else {
@@ -655,29 +654,28 @@ export const ScheduleRouteMapInner: React.FC<ScheduleRouteMapProps> = ({
         cluster.forEach((idx, pos) => {
           visited.add(idx);
           const angle = (Math.PI * 2 * pos) / cluster.length - Math.PI / 2;
-          const targetPt = L.point(
-            cx + Math.cos(angle) * radius,
-            cy + Math.sin(angle) * radius,
+          const targetLatLng = map.unproject(
+            {
+              x: cx + Math.cos(angle) * radius,
+              y: cy + Math.sin(angle) * radius,
+            },
+            currentZoom,
           );
-          const targetLatLng = map.layerPointToLatLng(targetPt);
           const stop = stops[idx];
           const entry = markersRef.current.get(stop.item.id);
           if (entry) {
             entry.marker.setOpacity(1);
-            entry.marker.setLatLng(targetLatLng);
+            entry.marker.setPosition(targetLatLng);
           }
-          const leg = L.polyline(
-            [
-              [stop.rawLat, stop.rawLng],
-              [targetLatLng.lat, targetLatLng.lng],
+          const leg = map.addPolyline({
+            path: [
+              { lat: stop.rawLat, lng: stop.rawLng },
+              targetLatLng,
             ],
-            {
-              color: '#171717',
-              weight: 1.25,
-              opacity: 0.45,
-              interactive: false,
-            },
-          ).addTo(map);
+            color: '#171717',
+            weight: 1.25,
+            opacity: 0.45,
+          });
           spiderfyLayersRef.current.push(leg);
         });
       }
@@ -686,11 +684,11 @@ export const ScheduleRouteMapInner: React.FC<ScheduleRouteMapProps> = ({
 
   /** Center marker slightly above vertical midpoint so Bottom Stop Peek Card never covers the active pin */
   const focusLatLngAbovePeek = useCallback(
-    (map: L.Map, latLng: L.LatLngExpression, targetZoom?: number, animate = true) => {
+    (map: MapViewportHandle, latLng: LatLng, targetZoom?: number, animate = true) => {
       const zoom = targetZoom ?? map.getZoom();
       const projected = map.project(latLng, zoom);
       const offsetY = 58;
-      const shiftedCenter = map.unproject(L.point(projected.x, projected.y + offsetY), zoom);
+      const shiftedCenter = map.unproject({ x: projected.x, y: projected.y + offsetY }, zoom);
       map.setView(shiftedCenter, zoom, {
         animate: animate && !prefersReducedMotion(),
       });
@@ -704,7 +702,12 @@ export const ScheduleRouteMapInner: React.FC<ScheduleRouteMapProps> = ({
     const entry = markersRef.current.get(itemId);
     if (entry && mapRef.current) {
       const targetZoom = Math.max(mapRef.current.getZoom(), 15);
-      focusLatLngAbovePeek(mapRef.current, [entry.stop.rawLat, entry.stop.rawLng], targetZoom, true);
+      focusLatLngAbovePeek(
+        mapRef.current,
+        { lat: entry.stop.rawLat, lng: entry.stop.rawLng },
+        targetZoom,
+        true,
+      );
     }
     scrollTimelineStopNearest(itemId);
   };
@@ -716,34 +719,36 @@ export const ScheduleRouteMapInner: React.FC<ScheduleRouteMapProps> = ({
     const matching =
       nextCat === 'all' ? plotted : plotted.filter((p) => p.item.category === nextCat);
     if (matching.length === 1) {
-      focusLatLngAbovePeek(map, [matching[0].rawLat, matching[0].rawLng], 15, true);
+      focusLatLngAbovePeek(map, { lat: matching[0].rawLat, lng: matching[0].rawLng }, 15, true);
     } else if (matching.length > 1) {
-      const b = L.latLngBounds(matching.map((p) => [p.rawLat, p.rawLng] as [number, number]));
-      map.fitBounds(b, {
-        paddingTopLeft: [48, 62],
-        paddingBottomRight: [56, 84],
-        maxZoom: 16,
-        animate: !prefersReducedMotion(),
-      });
+      map.fitBounds(
+        matching.map((p) => ({ lat: p.rawLat, lng: p.rawLng })),
+        {
+          paddingTopLeft: [48, 62],
+          paddingBottomRight: [56, 84],
+          maxZoom: 16,
+          animate: !prefersReducedMotion(),
+        },
+      );
     }
   };
 
-  // Initialize Leaflet map lazily once we actually have plotted points
+  // Initialize unified map engine lazily once we actually have plotted points
   useEffect(() => {
     if (!hasPlotted || !mapElRef.current) return undefined;
     if (!mapRef.current) {
-      const initCenter: [number, number] = firstCoord
-        ? [firstCoord.lat, firstCoord.lng]
-        : [35.007, 135.763];
-      const m = L.map(mapElRef.current, {
-        zoomControl: false,
-        attributionControl: false,
+      const initCenter: LatLng = firstCoord
+        ? { lat: firstCoord.lat, lng: firstCoord.lng }
+        : { lat: 35.007, lng: 135.763 };
+      const m = createSpotwayMap({
+        container: mapElRef.current,
+        center: initCenter,
+        zoom: 14,
         minZoom: 2,
         maxZoom: 19,
-      }).setView(initCenter, 14);
-      const attr = L.control.attribution({ position: 'bottomleft', prefix: false });
-      attr.addTo(m);
-      attributionRef.current = attr;
+        sourceId: tileSourceRef.current,
+        onStatusChange: setEngineStatus,
+      });
 
       m.on('click', () => {
         setDirOpen(false);
@@ -763,26 +768,22 @@ export const ScheduleRouteMapInner: React.FC<ScheduleRouteMapProps> = ({
     }
 
     const map = mapRef.current;
-    map.eachLayer((layer) => {
-      if (!(layer instanceof L.TileLayer)) {
-        map.removeLayer(layer);
-      }
-    });
+    map.clearOverlays();
     markersRef.current.clear();
     spiderfyLayersRef.current = [];
     backupLayersRef.current = [];
 
     const currentPlotted = plottedRef.current;
-    const routeLatLngs: L.LatLngExpression[] = [];
-    const fitLatLngs: L.LatLngExpression[] = [];
+    const routeLatLngs: LatLng[] = [];
+    const fitLatLngs: LatLng[] = [];
 
     currentPlotted.forEach((p) => {
       const destLoc = p.plotDestLocation;
 
       if (!p.isUntimed && !p.isStaying) {
-        routeLatLngs.push([p.rawLat, p.rawLng]);
+        routeLatLngs.push({ lat: p.rawLat, lng: p.rawLng });
       }
-      fitLatLngs.push([p.rawLat, p.rawLng]);
+      fitLatLngs.push({ lat: p.rawLat, lng: p.rawLng });
 
       const isAct = highlightedRef.current === p.item.id;
       const isDim = catFilterRef.current !== 'all' && p.item.category !== catFilterRef.current;
@@ -798,7 +799,8 @@ export const ScheduleRouteMapInner: React.FC<ScheduleRouteMapProps> = ({
             : '';
       const tooltipLabel = `${p.seq !== null ? `${p.seq}. ` : ''}${p.item.name}${p.effectiveStartTime ? ` · ${p.effectiveStartTime}` : stayTag}${transportTag}${alertInfo ? `（${alertInfo.tooltipTag}）` : ''}`;
 
-      const marker = L.marker([p.rawLat, p.rawLng], {
+      const marker = map.addMarker({
+        position: { lat: p.rawLat, lng: p.rawLng },
         icon: buildPinIcon({
           seq: p.seq,
           isUntimed: p.isUntimed,
@@ -811,36 +813,32 @@ export const ScheduleRouteMapInner: React.FC<ScheduleRouteMapProps> = ({
           hasAlert,
         }),
         alt: tooltipLabel,
-        zIndexOffset: isAct ? 1000 : hasAlert ? 500 + baseZ : baseZ,
-      }).addTo(map);
-
-      marker.bindTooltip(tooltipLabel, {
-        direction: 'top',
-        offset: [0, -15],
-        className: 'sw-map-pin-tooltip',
+        tooltip: tooltipLabel,
+        zIndex: isAct ? 1000 : hasAlert ? 500 + baseZ : baseZ,
+        onClick: () => {
+          setDirOpen(false);
+          onSelectStopRef.current(p.item.id);
+          scrollTimelineStopNearest(p.item.id);
+        },
       });
 
-      marker.on('click', (ev) => {
-        L.DomEvent.stopPropagation(ev);
-        setDirOpen(false);
-        onSelectStopRef.current(p.item.id);
-        scrollTimelineStopNearest(p.item.id);
-      });
-
-      let destMarker: L.Marker | undefined;
+      let destMarker: MapMarkerHandle | undefined;
       if (destLoc) {
         if (!p.isUntimed) {
-          routeLatLngs.push([destLoc.lat, destLoc.lng]);
+          routeLatLngs.push({ lat: destLoc.lat, lng: destLoc.lng });
         }
-        fitLatLngs.push([destLoc.lat, destLoc.lng]);
-        L.polyline(
-          [
-            [p.rawLat, p.rawLng],
-            [destLoc.lat, destLoc.lng],
+        fitLatLngs.push({ lat: destLoc.lat, lng: destLoc.lng });
+        map.addPolyline({
+          path: [
+            { lat: p.rawLat, lng: p.rawLng },
+            { lat: destLoc.lat, lng: destLoc.lng },
           ],
-          { color: '#7C3AED', weight: 2.6, opacity: 0.85, interactive: false },
-        ).addTo(map);
-        destMarker = L.marker([destLoc.lat, destLoc.lng], {
+          color: '#7C3AED',
+          weight: 2.6,
+          opacity: 0.85,
+        });
+        destMarker = map.addMarker({
+          position: { lat: destLoc.lat, lng: destLoc.lng },
           icon: buildPinIcon({
             seq: p.seq,
             isUntimed: p.isUntimed,
@@ -851,18 +849,13 @@ export const ScheduleRouteMapInner: React.FC<ScheduleRouteMapProps> = ({
             variant: 'dest',
           }),
           alt: `目的地：${destLoc.name}`,
-          zIndexOffset: isAct ? 990 : baseZ - 1,
-        }).addTo(map);
-        destMarker.bindTooltip(`目的地：${destLoc.name}`, {
-          direction: 'top',
-          offset: [0, -14],
-          className: 'sw-map-pin-tooltip',
-        });
-        destMarker.on('click', (ev) => {
-          L.DomEvent.stopPropagation(ev);
-          setDirOpen(false);
-          onSelectStopRef.current(p.item.id);
-          scrollTimelineStopNearest(p.item.id);
+          tooltip: `目的地：${destLoc.name}`,
+          zIndex: isAct ? 990 : baseZ - 1,
+          onClick: () => {
+            setDirOpen(false);
+            onSelectStopRef.current(p.item.id);
+            scrollTimelineStopNearest(p.item.id);
+          },
         });
       }
 
@@ -870,39 +863,47 @@ export const ScheduleRouteMapInner: React.FC<ScheduleRouteMapProps> = ({
     });
 
     if (routeLatLngs.length > 1) {
-      L.polyline(routeLatLngs, {
+      map.addPolyline({
+        path: routeLatLngs,
         color: '#171717',
         weight: 2.0,
         dashArray: '5 6',
         opacity: 0.62,
-        interactive: false,
-      }).addTo(map);
+      });
     }
 
     // Subtle indigo dashed legs connecting hotel start/return anchors into the day's loop
     for (const [fromPt, toPt] of stayLegsRef.current) {
-      L.polyline([fromPt, toPt], {
+      map.addPolyline({
+        path: [
+          { lat: fromPt[0], lng: fromPt[1] },
+          { lat: toPt[0], lng: toPt[1] },
+        ],
         color: '#4F46E5',
         weight: 1.9,
         dashArray: '4 6',
         opacity: 0.65,
-        interactive: false,
-      }).addTo(map);
+      });
     }
 
     const shouldRefit = prevCoordSigRef.current !== coordSignature;
     prevCoordSigRef.current = coordSignature;
 
     if (fitLatLngs.length === 0) {
-      boundsRef.current = null;
+      boundsPointsRef.current = [];
       pendingFitRef.current = false;
     } else {
-      boundsRef.current = L.latLngBounds(fitLatLngs);
+      boundsPointsRef.current = fitLatLngs;
       if (shouldRefit) {
         const el = mapElRef.current;
         if (el && el.clientWidth > 40 && el.clientHeight > 40) {
           map.invalidateSize();
-          map.fitBounds(boundsRef.current, { paddingTopLeft: [48, 62], paddingBottomRight: [56, 84], maxZoom: 16, animate: false });
+          map.fitBounds(fitLatLngs, {
+            paddingTopLeft: [48, 62],
+            paddingBottomRight: [56, 84],
+            maxZoom: 16,
+            animate: false,
+          });
           pendingFitRef.current = false;
         } else {
           pendingFitRef.current = true;
@@ -922,9 +923,14 @@ export const ScheduleRouteMapInner: React.FC<ScheduleRouteMapProps> = ({
       const map = mapRef.current;
       if (!map || el.clientWidth <= 40 || el.clientHeight <= 40) return;
       map.invalidateSize();
-      if (pendingFitRef.current && boundsRef.current) {
+      if (pendingFitRef.current && boundsPointsRef.current.length > 0) {
         pendingFitRef.current = false;
-        map.fitBounds(boundsRef.current, { paddingTopLeft: [48, 62], paddingBottomRight: [56, 84], maxZoom: 16, animate: false });
+        map.fitBounds(boundsPointsRef.current, {
+          paddingTopLeft: [48, 62],
+          paddingBottomRight: [56, 84],
+          maxZoom: 16,
+          animate: false,
+        });
       }
       applyDynamicSpiderfy(map);
     });
@@ -939,7 +945,7 @@ export const ScheduleRouteMapInner: React.FC<ScheduleRouteMapProps> = ({
 
     // Clear previous backup pins
     backupLayersRef.current.forEach((layer) => {
-      if (map.hasLayer(layer)) map.removeLayer(layer);
+      layer.remove();
     });
     backupLayersRef.current = [];
 
@@ -961,7 +967,7 @@ export const ScheduleRouteMapInner: React.FC<ScheduleRouteMapProps> = ({
           hasAlert,
         }),
       );
-      marker.setZIndexOffset(isAct ? 1000 : hasAlert ? 500 + baseZ : baseZ);
+      marker.setZIndex(isAct ? 1000 : hasAlert ? 500 + baseZ : baseZ);
       if (destMarker) {
         destMarker.setIcon(
           buildPinIcon({
@@ -974,41 +980,34 @@ export const ScheduleRouteMapInner: React.FC<ScheduleRouteMapProps> = ({
             variant: 'dest',
           }),
         );
-        destMarker.setZIndexOffset(isAct ? 990 : baseZ - 1);
+        destMarker.setZIndex(isAct ? 990 : baseZ - 1);
       }
 
       if (isAct && mapElRef.current && mapElRef.current.clientWidth > 40) {
         // Render subtle dotted backup-location pins tethered to active stop (shopping & food only)
         if (supportsBackupLocations(stop.item.category) && stop.item.backupLocations.length > 0) {
           stop.item.backupLocations.forEach((bk, bkIdx) => {
-            const tether = L.polyline(
-              [
-                [stop.rawLat, stop.rawLng],
-                [bk.lat, bk.lng],
+            const tether = map.addPolyline({
+              path: [
+                { lat: stop.rawLat, lng: stop.rawLng },
+                { lat: bk.lat, lng: bk.lng },
               ],
-              {
-                color: '#71717A',
-                weight: 1.5,
-                dashArray: '3 5',
-                opacity: 0.72,
-                interactive: false,
-              },
-            ).addTo(map);
-            const bkMarker = L.marker([bk.lat, bk.lng], {
-              icon: buildBackupPinIcon(bkIdx),
-              zIndexOffset: 880,
-            }).addTo(map);
-            bkMarker.bindTooltip(`备用 ${bkIdx + 1}：${bk.name}`, {
-              direction: 'top',
-              offset: [0, -12],
-              className: 'sw-map-pin-tooltip',
+              color: '#71717A',
+              weight: 1.5,
+              dashArray: '3 5',
+              opacity: 0.72,
             });
-            bkMarker.on('click', (ev) => {
-              L.DomEvent.stopPropagation(ev);
-              setPeekBackupsOpen(true);
-              setFocusedBackupId(bk.id);
-              const curZ = map.getZoom();
-              focusLatLngAbovePeek(map, [bk.lat, bk.lng], curZ < 14 ? 15 : curZ, true);
+            const bkMarker = map.addMarker({
+              position: { lat: bk.lat, lng: bk.lng },
+              icon: buildBackupPinIcon(bkIdx),
+              zIndex: 880,
+              tooltip: `备用 ${bkIdx + 1}：${bk.name}`,
+              onClick: () => {
+                setPeekBackupsOpen(true);
+                setFocusedBackupId(bk.id);
+                const curZ = map.getZoom();
+                focusLatLngAbovePeek(map, { lat: bk.lat, lng: bk.lng }, curZ < 14 ? 15 : curZ, true);
+              },
             });
             backupLayersRef.current.push(tether, bkMarker);
           });
@@ -1016,7 +1015,7 @@ export const ScheduleRouteMapInner: React.FC<ScheduleRouteMapProps> = ({
 
         const curZoom = map.getZoom();
         const targetZoom = curZoom < 13 ? 15 : curZoom;
-        focusLatLngAbovePeek(map, [stop.rawLat, stop.rawLng], targetZoom, true);
+        focusLatLngAbovePeek(map, { lat: stop.rawLat, lng: stop.rawLng }, targetZoom, true);
       }
     });
   }, [highlightedItemId, focusSeq, catFilter, stopAlertMap, focusLatLngAbovePeek]);
@@ -1035,91 +1034,49 @@ export const ScheduleRouteMapInner: React.FC<ScheduleRouteMapProps> = ({
         const safeZoom = Math.max(map.getZoom(), 15);
         focusLatLngAbovePeek(
           map,
-          [activeEntry.stop.rawLat, activeEntry.stop.rawLng],
+          { lat: activeEntry.stop.rawLat, lng: activeEntry.stop.rawLng },
           safeZoom,
           false,
         );
         pendingFitRef.current = false;
-      } else if (boundsRef.current && visibleTrigger?.endsWith('_map')) {
+      } else if (boundsPointsRef.current.length > 0 && visibleTrigger?.endsWith('_map')) {
         pendingFitRef.current = false;
-        map.fitBounds(boundsRef.current, { paddingTopLeft: [48, 62], paddingBottomRight: [56, 84], maxZoom: 16, animate: false });
+        map.fitBounds(boundsPointsRef.current, {
+          paddingTopLeft: [48, 62],
+          paddingBottomRight: [56, 84],
+          maxZoom: 16,
+          animate: false,
+        });
       }
       applyDynamicSpiderfy(map);
     }, 60);
     return () => window.clearTimeout(t);
   }, [visibleTrigger, focusLatLngAbovePeek, applyDynamicSpiderfy]);
 
-  // Lazy tile mounting
+  // Engine / style switching and explicit retry
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || !hasPlotted) {
-      if (tileHandleRef.current) {
-        tileHandleRef.current.cleanup();
-        tileHandleRef.current = null;
-      }
-      setTileHealth('ready');
-      return undefined;
-    }
-
-    if (tileHandleRef.current) {
-      tileHandleRef.current.cleanup();
-      tileHandleRef.current = null;
-    }
-
-    const spec = getMapTileSource(tileSource);
-    const attr = attributionRef.current;
-    if (attr) {
-      (attr as unknown as { _attributions: Record<string, number> })._attributions = {};
-      attr.addAttribution(spec.attribution);
-    }
-
-    setTileHealth('loading');
-    const handle = attachManagedTileLayer(map, tileSource, (health) => {
-      setTileHealth(health);
-      if (health === 'error') {
-        triedSourcesRef.current.add(tileSource);
-        if (allowAutoFallbackRef.current) {
-          allowAutoFallbackRef.current = false;
-          const fallback = getNextFallbackSource(tileSource, triedSourcesRef.current);
-          if (fallback) {
-            triedSourcesRef.current.add(fallback);
-            setTileSource(fallback);
-          }
-        }
-      }
-    });
-    tileHandleRef.current = handle;
-
-    return () => {
-      handle.cleanup();
-      if (tileHandleRef.current === handle) {
-        tileHandleRef.current = null;
-      }
-    };
+    if (!map || !hasPlotted) return;
+    const isRetry = tileRetrySeq !== prevRetrySeqRef.current;
+    prevRetrySeqRef.current = tileRetrySeq;
+    map.setSource(tileSource, { retry: isRetry });
   }, [tileSource, mapReadySeq, hasPlotted, tileRetrySeq]);
 
   // Unmount cleanup
   useEffect(() => {
     return () => {
-      if (tileHandleRef.current) {
-        tileHandleRef.current.cleanup();
-        tileHandleRef.current = null;
-      }
       if (mapRef.current) {
-        mapRef.current.stop();
-        mapRef.current.off();
-        mapRef.current.remove();
+        mapRef.current.destroy();
         mapRef.current = null;
-        attributionRef.current = null;
       }
     };
   }, []);
 
   const handleFitAll = () => {
-    if (mapRef.current && boundsRef.current) {
+    if (mapRef.current && boundsPointsRef.current.length > 0) {
       setCatFilter('all');
       onSelectStop(null);
-      mapRef.current.fitBounds(boundsRef.current, {
+      mapRef.current.fitBounds(boundsPointsRef.current, {
         padding: [54, 54],
         maxZoom: 16,
         animate: !prefersReducedMotion(),
@@ -1380,7 +1337,7 @@ export const ScheduleRouteMapInner: React.FC<ScheduleRouteMapProps> = ({
                   const map = mapRef.current;
                   if (map) {
                     const curZ = map.getZoom();
-                    focusLatLngAbovePeek(map, [stop.rawLat, stop.rawLng], curZ < 14 ? 15 : curZ, true);
+                    focusLatLngAbovePeek(map, { lat: stop.rawLat, lng: stop.rawLng }, curZ < 14 ? 15 : curZ, true);
                   }
                 }}
               >
@@ -1459,7 +1416,7 @@ export const ScheduleRouteMapInner: React.FC<ScheduleRouteMapProps> = ({
                     const map = mapRef.current;
                     if (map) {
                       const curZ = map.getZoom();
-                      focusLatLngAbovePeek(map, [bk.lat, bk.lng], curZ < 14 ? 15 : curZ, true);
+                      focusLatLngAbovePeek(map, { lat: bk.lat, lng: bk.lng }, curZ < 14 ? 15 : curZ, true);
                     }
                   }}
                 >
@@ -1745,14 +1702,14 @@ export const ScheduleRouteMapInner: React.FC<ScheduleRouteMapProps> = ({
               />
             </div>
 
-            {tileHealth === 'loading' && (
+            {engineStatus.health === 'loading' && (
               <div className="sw-lp-tile-pill sw-map-tile-status" role="status">
                 <span className="sw-map-tile-spinner" aria-hidden="true" />
                 <span>加载底图中…</span>
               </div>
             )}
 
-            {tileHealth === 'error' && (
+            {engineStatus.health === 'error' ? (
               <div className="sw-lp-tile-pill sw-lp-tile-pill--warn sw-map-tile-status" role="status">
                 <span>底图加载受限</span>
                 <button
@@ -1771,7 +1728,32 @@ export const ScheduleRouteMapInner: React.FC<ScheduleRouteMapProps> = ({
                   <span>换用 {altProviderLabel}</span>
                 </button>
               </div>
-            )}
+            ) : engineStatus.fallbackActive && engineStatus.health === 'ready' ? (
+              <div className="sw-lp-tile-pill sw-lp-tile-pill--info sw-map-tile-status" role="status">
+                <span>
+                  {engineStatus.fallbackReason === 'missing_key'
+                    ? '当前使用备用底图'
+                    : `${getMapTileSource(tileSource).shortLabel} 受限 · 已切备用底图`}
+                </span>
+                {engineStatus.fallbackReason !== 'missing_key' && (
+                  <button
+                    type="button"
+                    className="sw-lp-tile-switch-btn"
+                    onClick={() => setTileRetrySeq((n) => n + 1)}
+                  >
+                    <RefreshCw className="size-3" aria-hidden="true" />
+                    <span>重试</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="sw-lp-tile-switch-btn"
+                  onClick={() => handleManualTileSourceChange(altProviderSource)}
+                >
+                  <span>换用 {altProviderLabel}</span>
+                </button>
+              </div>
+            ) : null}
 
             <div className="sw-map-bottom-overlay">
               <div className="sw-lp-fab-stack sw-map-fab-stack">

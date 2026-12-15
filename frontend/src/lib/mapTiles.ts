@@ -1,15 +1,9 @@
-import L from 'leaflet';
 import { isInMainlandChinaOrMacauHK } from '../domain/helpers';
 import type { MapProviderId } from '../domain/types';
+import type { MapHealth, MapStyleId, MapTileSourceId } from './mapEngine/types';
 
-export type { MapProviderId };
-export type MapStyleId = 'standard' | 'satellite';
-
-export type MapTileSourceId =
-  | 'google_standard'
-  | 'google_satellite'
-  | 'amap_standard'
-  | 'amap_satellite';
+export type { MapProviderId, MapStyleId, MapTileSourceId };
+export type TileHealth = MapHealth;
 
 export interface MapTileSource {
   id: MapTileSourceId;
@@ -17,13 +11,14 @@ export interface MapTileSource {
   style: MapStyleId;
   label: string;
   shortLabel: string;
-  url: string;
-  overlayUrl?: string;
-  subdomains?: string[];
   maxZoom: number;
   attribution: string;
 }
 
+/**
+ * Logical map sources backed by official Google Maps JavaScript API and Amap JS API 2.0
+ * (see `src/lib/mapEngine/`), with compliant Esri World Topo Map / Esri World Imagery fallback.
+ */
 export const MAP_TILE_SOURCES: readonly MapTileSource[] = [
   {
     id: 'google_standard',
@@ -31,8 +26,6 @@ export const MAP_TILE_SOURCES: readonly MapTileSource[] = [
     style: 'standard',
     label: 'Google 地图',
     shortLabel: 'Google',
-    url: 'https://mt{s}.google.com/vt/lyrs=m&hl=zh-CN&x={x}&y={y}&z={z}',
-    subdomains: ['0', '1', '2', '3'],
     maxZoom: 20,
     attribution: '&copy; Google Maps',
   },
@@ -42,8 +35,6 @@ export const MAP_TILE_SOURCES: readonly MapTileSource[] = [
     style: 'satellite',
     label: 'Google 卫星',
     shortLabel: 'Google',
-    url: 'https://mt{s}.google.com/vt/lyrs=y&hl=zh-CN&x={x}&y={y}&z={z}',
-    subdomains: ['0', '1', '2', '3'],
     maxZoom: 20,
     attribution: '&copy; Google Maps',
   },
@@ -53,9 +44,7 @@ export const MAP_TILE_SOURCES: readonly MapTileSource[] = [
     style: 'standard',
     label: '高德地图',
     shortLabel: '高德',
-    url: 'https://webrd0{s}.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x={x}&y={y}&z={z}',
-    subdomains: ['1', '2', '3', '4'],
-    maxZoom: 18,
+    maxZoom: 20,
     attribution: '&copy; 高德地图',
   },
   {
@@ -64,9 +53,6 @@ export const MAP_TILE_SOURCES: readonly MapTileSource[] = [
     style: 'satellite',
     label: '高德卫星',
     shortLabel: '高德',
-    url: 'https://webst0{s}.is.autonavi.com/appmaptile?style=6&x={x}&y={y}&z={z}',
-    overlayUrl: 'https://webst0{s}.is.autonavi.com/appmaptile?style=8&x={x}&y={y}&z={z}',
-    subdomains: ['1', '2', '3', '4'],
     maxZoom: 18,
     attribution: '&copy; 高德地图',
   },
@@ -187,90 +173,4 @@ export function subscribeMapTileSource(
   };
   window.addEventListener(SYNC_EVENT, handler);
   return () => window.removeEventListener(SYNC_EVENT, handler);
-}
-
-export type TileHealth = 'loading' | 'ready' | 'error';
-
-export interface AttachedTileLayerHandle {
-  layer: L.TileLayer;
-  cleanup: () => void;
-}
-
-/**
- * Attaches a Leaflet TileLayer (plus optional hybrid label overlay for Amap satellite)
- * with lightweight load/error telemetry.
- */
-export function attachManagedTileLayer(
-  map: L.Map,
-  sourceId: MapTileSourceId,
-  onHealthChange?: (health: TileHealth) => void,
-): AttachedTileLayerHandle {
-  const spec = getMapTileSource(sourceId);
-  let loadedCount = 0;
-  let errorCount = 0;
-  let disposed = false;
-
-  onHealthChange?.('loading');
-
-  const layer = L.tileLayer(spec.url, {
-    maxZoom: spec.maxZoom,
-    subdomains: spec.subdomains ?? 'abc',
-  });
-
-  const overlayLayer = spec.overlayUrl
-    ? L.tileLayer(spec.overlayUrl, {
-        maxZoom: spec.maxZoom,
-        subdomains: spec.subdomains ?? 'abc',
-      })
-    : null;
-
-  const timeoutId = window.setTimeout(() => {
-    if (!disposed && loadedCount === 0) {
-      onHealthChange?.('error');
-    }
-  }, 7500);
-
-  const onTileLoad = () => {
-    if (disposed) return;
-    loadedCount += 1;
-    if (loadedCount === 1) {
-      window.clearTimeout(timeoutId);
-      onHealthChange?.('ready');
-    }
-  };
-
-  const onTileError = () => {
-    if (disposed) return;
-    errorCount += 1;
-    if (loadedCount === 0 && errorCount >= 6) {
-      window.clearTimeout(timeoutId);
-      onHealthChange?.('error');
-    }
-  };
-
-  layer.on('tileload', onTileLoad);
-  layer.on('tileerror', onTileError);
-  layer.addTo(map);
-  overlayLayer?.addTo(map);
-
-  map.setMaxZoom(spec.maxZoom);
-  if (map.getZoom() > spec.maxZoom) {
-    map.setZoom(spec.maxZoom, { animate: false });
-  }
-
-  return {
-    layer,
-    cleanup: () => {
-      disposed = true;
-      window.clearTimeout(timeoutId);
-      layer.off('tileload', onTileLoad);
-      layer.off('tileerror', onTileError);
-      if (map.hasLayer(layer)) {
-        map.removeLayer(layer);
-      }
-      if (overlayLayer && map.hasLayer(overlayLayer)) {
-        map.removeLayer(overlayLayer);
-      }
-    },
-  };
 }
