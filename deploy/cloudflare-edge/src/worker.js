@@ -91,6 +91,79 @@ async function handleMediaProxy(request, env) {
   });
 }
 
+const AMAP_PROXY_PREFIX = "/_AMapService";
+
+function resolveAmapUpstreamOrigin(subPath) {
+  if (subPath === "/v4/map/styles" || subPath.startsWith("/v4/map/styles/")) {
+    return "https://webapi.amap.com";
+  }
+  if (subPath === "/v3/vectormap" || subPath.startsWith("/v3/vectormap/")) {
+    return "https://fmap01.amap.com";
+  }
+  return "https://restapi.amap.com";
+}
+
+async function handleAmapServiceProxy(request, env) {
+  const method = request.method.toUpperCase();
+  if (method !== "GET" && method !== "HEAD" && method !== "POST") {
+    return new Response("Method Not Allowed", {
+      status: 405,
+      headers: { allow: "GET, HEAD, POST" },
+    });
+  }
+
+  const securityCode = (env.AMAP_WEB_JS_SECURITY_CODE || "").trim();
+  if (!securityCode) {
+    return new Response("AMAP_WEB_JS_SECURITY_CODE is not configured", { status: 502 });
+  }
+
+  const incomingUrl = new URL(request.url);
+  const subPath = incomingUrl.pathname.slice(AMAP_PROXY_PREFIX.length);
+  if (!subPath.startsWith("/") || subPath === "/") {
+    return new Response("Not Found", { status: 404 });
+  }
+
+  let decodedSubPath;
+  try {
+    decodedSubPath = decodeURIComponent(subPath);
+  } catch {
+    return new Response("Bad Request", { status: 400 });
+  }
+  if (decodedSubPath.includes("..") || decodedSubPath.includes("\\")) {
+    return new Response("Bad Request", { status: 400 });
+  }
+
+  const upstreamOrigin = resolveAmapUpstreamOrigin(subPath);
+  const upstreamUrl = new URL(subPath, upstreamOrigin);
+  for (const [k, v] of incomingUrl.searchParams.entries()) {
+    if (k.toLowerCase() === "jscode") continue;
+    upstreamUrl.searchParams.append(k, v);
+  }
+  upstreamUrl.searchParams.set("jscode", securityCode);
+
+  const headers = new Headers(request.headers);
+  headers.delete("host");
+  headers.delete("cookie");
+  headers.delete("authorization");
+  headers.delete("x-edge-secret");
+  headers.delete("x-edge-client-ip");
+
+  const hasBody = method !== "GET" && method !== "HEAD";
+  const upstreamRequest = new Request(upstreamUrl.toString(), {
+    method,
+    headers,
+    body: hasBody ? request.body : undefined,
+    redirect: "manual",
+  });
+
+  const upstreamResponse = await fetch(upstreamRequest);
+  return new Response(upstreamResponse.body, {
+    status: upstreamResponse.status,
+    statusText: upstreamResponse.statusText,
+    headers: upstreamResponse.headers,
+  });
+}
+
 const worker = {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -98,6 +171,10 @@ const worker = {
 
     if (url.pathname === "/api" || url.pathname.startsWith("/api/")) {
       return handleApiProxy(request, env);
+    }
+
+    if (url.pathname.startsWith(`${AMAP_PROXY_PREFIX}/`)) {
+      return handleAmapServiceProxy(request, env);
     }
 
     if (mediaPrefix && url.pathname.startsWith(`${mediaPrefix}/`)) {
